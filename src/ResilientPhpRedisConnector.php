@@ -36,13 +36,13 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
 
     /**
      * How long, in milliseconds, a timed-out attempt is not retried after this process gave up on a timeout to the same
-     * server. A long-lived worker then pays one extra attempt a minute while the server is down, not one per connect.
+     * server. A long-running process then pays one extra attempt a minute while the server is down, not one per connect.
      */
     private const float TIMEOUT_COOLDOWN_MILLISECONDS = 60_000.0;
 
     /**
-     * When this process last gave up on a timeout to each server ("host:port"), on the connector's clock. Static, so it
-     * outlives the container a request without Octane boots.
+     * When this process last gave up on a timeout to each server ("host:port"), on the connector's clock. Static, so a
+     * queue worker or an Octane worker keeps it across the containers it boots. PHP-FPM clears it with each request.
      *
      * @var array<string, float>
      */
@@ -166,7 +166,7 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
             $this->reapplyNativeRetryOptions($client, $config);
 
             // The server answers again, so its next timeout is a fresh one.
-            unset(self::$gaveUpOnTimeoutAt[self::server($config)]);
+            unset(self::$gaveUpOnTimeoutAt[$this->server($config)]);
 
             if ($lastReason !== null && $this->report instanceof Closure) {
                 ($this->report)(new ConnectRecovered(
@@ -203,9 +203,9 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
     /**
      * @param  array<string, mixed>  $config
      */
-    private static function server(array $config): string
+    private function server(array $config): string
     {
-        return (string) $config['host'].':'.(int) $config['port'];
+        return ($config['host'] ?? '').':'.($config['port'] ?? '');
     }
 
     /**
@@ -216,7 +216,7 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
     private function giveUp(Throwable $e, array $config, int $attempts, float $milliseconds, float $lastAttemptMilliseconds): never
     {
         if (Failure::isTimeout($e)) {
-            self::$gaveUpOnTimeoutAt[self::server($config)] = $this->now();
+            self::$gaveUpOnTimeoutAt[$this->server($config)] = $this->now();
         }
 
         if ($this->report instanceof Closure) {
@@ -242,7 +242,7 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
      */
     private function gaveUpOnTimeoutRecently(array $config): bool
     {
-        $gaveUpAt = self::$gaveUpOnTimeoutAt[self::server($config)] ?? null;
+        $gaveUpAt = self::$gaveUpOnTimeoutAt[$this->server($config)] ?? null;
 
         return $gaveUpAt !== null && $this->now() - $gaveUpAt < self::TIMEOUT_COOLDOWN_MILLISECONDS;
     }

@@ -4,17 +4,17 @@ All notable changes to `publicala/laravel-resilient-redis`.
 
 The top `## ` header is always the most recent version (`## vX.Y.Z`, exact), and that header is the source of truth the release workflow reads. Adding a new top block to this file is what cuts a release.
 
+## v3.6.0
+
+### Changed
+
+- **A connect that times out gets one more attempt.** A connect or TLS handshake that timed out was never retried, on the view that the server was overloaded. Across production applications with a 2 second `timeout`, nearly every failed connect turned out to be a single timeout that the next connect got past, while a server that was really down timed out every connect for minutes. A timed-out attempt now gets one retry when the connection allows retries, no earlier attempt of the same connect timed out, the retry can wait out the whole `timeout` before the retry window closes (with the defaults, the connect gives up after about 4.2 seconds instead of 2), and the process has not given up on a timeout to the same host and port in the last minute without a connect to it succeeding since. That last rule holds a queue worker, Horizon or Octane to one extra attempt a minute while the server stays down. PHP-FPM clears it with each request, so each FPM request that meets a server that is down pays the extra attempt. A recovery on the retry is reported with the reason `timed_out`. Set `connect_retries` to 0 to turn every connect retry off.
+
 ## v3.5.1
 
 ### Changed
 
 - **PHPStan 2.3.7 or later in the development toolchain.** The type coverage step works on PHPStan 2.3.7, so the hold below 2.3.6 that v3.0.3 added is lifted. The constraint is a development dependency, so applications that install the package resolve nothing new.
-
-## v3.6.0
-
-### Changed
-
-- **A connect that times out gets one more attempt.** A connect or TLS handshake that timed out was never retried, on the view that the server was overloaded. Across production applications with a 2 second `timeout`, nearly every failed connect turned out to be a single timeout that the next connect got past, while a server that was really down timed out every connect for minutes. A timed-out attempt now gets one retry when the connection allows retries, no earlier attempt of the same connect timed out, the retry can wait out the whole `timeout` before the retry window closes (with the defaults, the connect gives up after about 4.2 seconds instead of 2), and the process has not given up on a timeout to the same host and port in the last minute without a connect to it succeeding since. That last rule holds a long-lived worker to one extra attempt a minute while the server stays down. A recovery on the retry is reported with the reason `timed_out`. Set `connect_retries` to 0 to turn every connect retry off.
 
 ## v3.5.0
 
