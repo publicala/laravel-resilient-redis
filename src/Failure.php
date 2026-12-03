@@ -62,10 +62,10 @@ final class Failure
     ];
 
     /**
-     * The reason a failed connect may be retried, or null when it may not.
+     * The reason a connect that failed fast may be retried, or null when it may not.
      *
-     * A timed-out connect or TLS handshake is never retried: the server or
-     * the network is struggling, and another attempt doubles the wait.
+     * A timed-out connect or TLS handshake is not one of them: the retry
+     * policy decides on a timeout by itself.
      */
     public static function retryableConnectReason(Throwable $e): ?string
     {

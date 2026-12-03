@@ -28,6 +28,7 @@ final readonly class ConnectRetryPolicy
     public function __construct(
         public int $retries,
         public float $windowMilliseconds,
+        public float $timeoutMilliseconds = 0.0,
     ) {}
 
     /**
@@ -40,16 +41,26 @@ final readonly class ConnectRetryPolicy
         return new self(
             retries: max(0, (int) ($config['connect_retries'] ?? self::DEFAULT_RETRIES)),
             windowMilliseconds: max(0.0, (float) ($config['connect_retry_window'] ?? self::DEFAULT_WINDOW_SECONDS)) * 1000,
+            timeoutMilliseconds: max(0.0, (float) ($config['timeout'] ?? 0.0)) * 1000,
         );
     }
 
     /**
      * The reason to retry a failed attempt, or null when the failure is final.
+     *
+     * @param  bool  $timedOutRecently  whether an earlier attempt of this connect timed out, or this process recently gave up on a timeout to the same server
      */
-    public function retryReason(int $attempt, Throwable $e, float $attemptMilliseconds): ?string
+    public function retryReason(int $attempt, Throwable $e, float $attemptMilliseconds, bool $timedOutRecently = false): ?string
     {
         if ($attempt > $this->retries) {
             return null;
+        }
+
+        // A timeout once in a while is a lost packet or a busy moment, which a fresh attempt gets past. One that follows
+        // another meets a server or network that is down, where a retry only doubles the wait. A connect with no timeout
+        // of its own waits for default_socket_timeout, too long to wait twice.
+        if (Failure::isTimeout($e)) {
+            return $timedOutRecently || $this->timeoutMilliseconds <= 0.0 ? null : Failure::TIMED_OUT;
         }
 
         $reason = Failure::retryableConnectReason($e);
@@ -80,10 +91,13 @@ final readonly class ConnectRetryPolicy
     }
 
     /**
-     * Whether an attempt may start this many milliseconds after the first one began.
+     * Whether an attempt, retried for this reason, may start this many milliseconds after the first one began.
+     * A retry after a timeout may wait out the whole timeout again, so it must be able to end within the window.
      */
-    public function allowsAttemptAt(float $elapsedMilliseconds): bool
+    public function allowsAttemptAt(float $elapsedMilliseconds, ?string $reason = null): bool
     {
-        return $elapsedMilliseconds < $this->windowMilliseconds;
+        $longestAttempt = $reason === Failure::TIMED_OUT ? $this->timeoutMilliseconds : 0.0;
+
+        return $elapsedMilliseconds + $longestAttempt < $this->windowMilliseconds;
     }
 }
