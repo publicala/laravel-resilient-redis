@@ -69,7 +69,7 @@ final class Failure
      */
     public static function retryableConnectReason(Throwable $e): ?string
     {
-        if (! self::isFromPhpRedis($e) || Str::contains($e->getMessage(), 'timed out')) {
+        if (! self::isFromPhpRedis($e) || self::isTimeout($e)) {
             return null;
         }
 
@@ -87,7 +87,7 @@ final class Failure
      */
     public static function connectFailureReason(Throwable $e): string
     {
-        if (self::isFromPhpRedis($e) && Str::contains($e->getMessage(), 'timed out')) {
+        if (self::isTimeout($e)) {
             return self::TIMED_OUT;
         }
 
@@ -96,6 +96,14 @@ final class Failure
         }
 
         return self::retryableConnectReason($e) ?? self::UNCLASSIFIED;
+    }
+
+    /**
+     * Whether phpredis reports a connect, TLS handshake or read that timed out.
+     */
+    public static function isTimeout(Throwable $e): bool
+    {
+        return self::isFromPhpRedis($e) && Str::contains($e->getMessage(), 'timed out');
     }
 
     /**
