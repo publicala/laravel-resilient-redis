@@ -213,6 +213,34 @@ it('gives a client that connected on a retry after a timeout its read timeout ba
     'none, so default_socket_timeout applies' => [null, (float) ini_get('default_socket_timeout')],
 ]);
 
+it('waits for the CLIENT SETNAME of a retry after a timeout only until the window closes, though Laravel gives the client its read timeout back before it', function (): void {
+    // The retry's handshake succeeds, the server answers its SELECT and never answers its CLIENT SETNAME.
+    $server = FakeRedisServer::start(['stall', 'serve-then-stall:1'], tls: true);
+    $reported = [];
+
+    $connector = connectorReportingTo($reported);
+    $startedAt = microtime(true);
+
+    expect(fn (): PhpRedisConnection => $connector->connect(retryingTimeouts($server, ['connect_retry_window' => 0.8, 'read_timeout' => 5.0, 'name' => 'worker']), []))
+        ->toThrow(RedisException::class);
+
+    expect(microtime(true) - $startedAt)->toBeLessThan(1.5)
+        ->and($server->commands())->toBe(['SELECT 0', 'CLIENT SETNAME worker'])
+        ->and($reported[0])->toBeInstanceOf(ConnectFailed::class)
+        ->and($reported[0]->context()['attempts'])->toBe(2);
+});
+
+it('names a client that connected on a retry after a timeout, and gives it its read timeout back', function (): void {
+    $server = FakeRedisServer::start(['stall', 'serve'], tls: true);
+    $reported = [];
+
+    $connection = connectorReportingTo($reported)->connect(retryingTimeouts($server, ['read_timeout' => 1.5, 'name' => 'worker']), []);
+
+    expect($connection->client()->getOption(Redis::OPT_READ_TIMEOUT))->toBe(1.5)
+        ->and($server->commands())->toBe(['SELECT 0', 'CLIENT SETNAME worker'])
+        ->and($reported[0])->toBeInstanceOf(ConnectRecovered::class);
+});
+
 it('gives a later client its own read timeout after a retry after a timeout failed during its setup replies', function (): void {
     // The retries' handshakes succeed, and the server resets each SELECT.
     $server = FakeRedisServer::start(['stall', 'serve-then-reset:0', 'serve-then-reset:0', 'serve'], tls: true);

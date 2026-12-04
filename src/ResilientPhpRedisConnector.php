@@ -153,8 +153,10 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
             $this->setupDeadline = $timedOut ? $firstAttemptAt + $policy->windowMilliseconds : null;
 
             try {
-                $client = parent::createClient($attemptConfig);
-                $this->restoreReadTimeoutAfterSetup($client);
+                // Laravel gives the client its configured read timeout back before CLIENT SETNAME, so an attempt held to the
+                // window sends that command itself.
+                $client = parent::createClient($this->setupDeadline === null ? $attemptConfig : Arr::except($attemptConfig, 'name'));
+                $this->finishSetup($client, $attemptConfig);
             } catch (Throwable $e) {
                 $failedAfter = $this->now() - $attemptStartedAt;
                 $this->closeFailedClient((bool) ($attemptConfig['persistent'] ?? false));
@@ -323,15 +325,25 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
     }
 
     /**
-     * Give a client whose setup replies had to arrive before the window closed its read timeout back.
+     * Name a client whose setup replies must arrive before the window closes, under that limit, and give it its read timeout back.
+     *
+     * @param  array<string, mixed>  $config
      */
-    private function restoreReadTimeoutAfterSetup(Redis $client): void
+    private function finishSetup(Redis $client, array $config): void
     {
-        if ($this->readTimeoutBeforeSetupDeadline === null) {
+        $deadline = $this->setupDeadline;
+        $readTimeout = $this->readTimeoutBeforeSetupDeadline;
+
+        if ($deadline === null || $readTimeout === null) {
             return;
         }
 
-        $client->setOption(Redis::OPT_READ_TIMEOUT, $this->readTimeoutBeforeSetupDeadline);
+        if (! empty($config['name'])) {
+            $client->setOption(Redis::OPT_READ_TIMEOUT, $this->setupReadTimeout($deadline, $readTimeout));
+            $client->client('SETNAME', $config['name']);
+        }
+
+        $client->setOption(Redis::OPT_READ_TIMEOUT, $readTimeout);
     }
 
     /**
