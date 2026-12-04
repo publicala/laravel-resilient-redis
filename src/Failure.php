@@ -99,11 +99,12 @@ final class Failure
     }
 
     /**
-     * Whether phpredis reports a connect, TLS handshake or read that timed out.
+     * Whether phpredis reports a connect, TLS handshake or read that timed out. A server's error reply that mentions a
+     * timeout (a proxy's or a replica's) is the server answering, not the transport timing out.
      */
     public static function isTimeout(Throwable $e): bool
     {
-        return self::isFromPhpRedis($e) && Str::contains($e->getMessage(), 'timed out');
+        return self::isFromPhpRedis($e) && ! self::isServerErrorReply($e) && Str::contains($e->getMessage(), 'timed out');
     }
 
     /**

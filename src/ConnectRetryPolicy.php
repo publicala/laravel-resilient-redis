@@ -29,6 +29,7 @@ final readonly class ConnectRetryPolicy
         public int $retries,
         public float $windowMilliseconds,
         public float $timeoutMilliseconds = 0.0,
+        public bool $retriesTimeouts = false,
     ) {}
 
     /**
@@ -42,13 +43,14 @@ final readonly class ConnectRetryPolicy
             retries: max(0, (int) ($config['connect_retries'] ?? self::DEFAULT_RETRIES)),
             windowMilliseconds: max(0.0, (float) ($config['connect_retry_window'] ?? self::DEFAULT_WINDOW_SECONDS)) * 1000,
             timeoutMilliseconds: max(0.0, (float) ($config['timeout'] ?? 0.0)) * 1000,
+            retriesTimeouts: filter_var($config['connect_retry_timeouts'] ?? false, FILTER_VALIDATE_BOOLEAN),
         );
     }
 
     /**
      * The reason to retry a failed attempt, or null when the failure is final.
      *
-     * @param  bool  $timedOutRecently  whether an earlier attempt of this connect timed out, or this process recently gave up on a timeout to the same server
+     * @param  bool  $timedOutRecently  whether an earlier attempt of this connect timed out, or this process spent its timeout retry on the same server within the last minute
      */
     public function retryReason(int $attempt, Throwable $e, float $attemptMilliseconds, bool $timedOutRecently = false): ?string
     {
@@ -58,9 +60,9 @@ final readonly class ConnectRetryPolicy
 
         // A timeout once in a while is a lost packet or a busy moment, which a fresh attempt gets past. One that follows
         // another meets a server or network that is down, where a retry only doubles the wait. A connect with no timeout
-        // of its own waits for default_socket_timeout, too long to wait twice.
+        // of its own waits for default_socket_timeout, too long to wait twice. The connection opts in.
         if (Failure::isTimeout($e)) {
-            return $timedOutRecently || $this->timeoutMilliseconds <= 0.0 ? null : Failure::TIMED_OUT;
+            return $this->retriesTimeouts && ! $timedOutRecently && $this->timeoutMilliseconds > 0.0 ? Failure::TIMED_OUT : null;
         }
 
         $reason = Failure::retryableConnectReason($e);

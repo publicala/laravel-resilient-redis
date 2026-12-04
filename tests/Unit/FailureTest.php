@@ -103,4 +103,12 @@ it('names every connect failure, retried or not', function (Throwable $e, string
     'a refused connection' => [new RedisException('Connection refused'), 'connection_refused'],
     'a wrong password' => [new RedisException('WRONGPASS invalid username-password pair or user is disabled.'), Failure::UNCLASSIFIED],
     'a timeout outside phpredis' => [new RuntimeException('Operation timed out'), Failure::UNCLASSIFIED],
+    'a server error reply that mentions a timeout' => [new RedisException('MASTERDOWN upstream timed out'), Failure::UNCLASSIFIED],
 ]);
+
+it('reads a timeout only from the transport, never from a server error reply', function (): void {
+    expect(Failure::isTimeout(new RedisException('Connection timed out')))->toBeTrue()
+        ->and(Failure::isTimeout(new ErrorException('Redis::pconnect(): SSL: Handshake timed out')))->toBeTrue()
+        ->and(Failure::isTimeout(new RedisException('MASTERDOWN upstream timed out')))->toBeFalse()
+        ->and(Failure::isTimeout(new RuntimeException('Operation timed out')))->toBeFalse();
+});

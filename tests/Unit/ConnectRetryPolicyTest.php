@@ -12,12 +12,18 @@ it('allows two retries within six seconds when the connection sets nothing', fun
         ->and($policy->windowMilliseconds)->toBe(6000.0);
 });
 
-it('reads the retries, the window and the connect timeout from the connection config', function (): void {
-    $policy = ConnectRetryPolicy::fromConfig(['connect_retries' => '4', 'connect_retry_window' => '2.5', 'timeout' => '0.5']);
+it('reads the retries, the window, the connect timeout and the timeout retry from the connection config', function (): void {
+    $policy = ConnectRetryPolicy::fromConfig(['connect_retries' => '4', 'connect_retry_window' => '2.5', 'timeout' => '0.5', 'connect_retry_timeouts' => 'true']);
 
     expect($policy->retries)->toBe(4)
         ->and($policy->windowMilliseconds)->toBe(2500.0)
-        ->and($policy->timeoutMilliseconds)->toBe(500.0);
+        ->and($policy->timeoutMilliseconds)->toBe(500.0)
+        ->and($policy->retriesTimeouts)->toBeTrue();
+});
+
+it('leaves the timeout retry off unless the connection turns it on', function (): void {
+    expect(ConnectRetryPolicy::fromConfig([])->retriesTimeouts)->toBeFalse()
+        ->and(ConnectRetryPolicy::fromConfig(['connect_retry_timeouts' => 'off'])->retriesTimeouts)->toBeFalse();
 });
 
 it('treats a negative setting as zero', function (): void {
@@ -95,7 +101,7 @@ it('starts an attempt only before the window closes', function (): void {
 });
 
 it('retries a connect or TLS handshake that timed out once', function (Throwable $timeout): void {
-    $policy = new ConnectRetryPolicy(retries: 2, windowMilliseconds: 6000, timeoutMilliseconds: 2000);
+    $policy = new ConnectRetryPolicy(retries: 2, windowMilliseconds: 6000, timeoutMilliseconds: 2000, retriesTimeouts: true);
 
     expect($policy->retryReason(1, $timeout, 2000))->toBe(Failure::TIMED_OUT)
         ->and($policy->retryReason(2, $timeout, 2000))->toBe(Failure::TIMED_OUT);
@@ -105,31 +111,37 @@ it('retries a connect or TLS handshake that timed out once', function (Throwable
 ]);
 
 it('does not retry a timeout that follows a recent one', function (): void {
-    $policy = new ConnectRetryPolicy(retries: 2, windowMilliseconds: 6000, timeoutMilliseconds: 2000);
+    $policy = new ConnectRetryPolicy(retries: 2, windowMilliseconds: 6000, timeoutMilliseconds: 2000, retriesTimeouts: true);
 
     expect($policy->retryReason(2, new RedisException('Connection timed out'), 2000, timedOutRecently: true))->toBeNull();
 });
 
 it('keeps the rules for a fast failure that follows a timeout', function (): void {
-    $policy = new ConnectRetryPolicy(retries: 2, windowMilliseconds: 6000, timeoutMilliseconds: 2000);
+    $policy = new ConnectRetryPolicy(retries: 2, windowMilliseconds: 6000, timeoutMilliseconds: 2000, retriesTimeouts: true);
 
     expect($policy->retryReason(2, new RedisException('Connection refused'), 5, timedOutRecently: true))->toBe('connection_refused');
 });
 
 it('does not retry a timeout when the connection turns retries off', function (): void {
-    $policy = new ConnectRetryPolicy(retries: 0, windowMilliseconds: 6000, timeoutMilliseconds: 2000);
+    $policy = new ConnectRetryPolicy(retries: 0, windowMilliseconds: 6000, timeoutMilliseconds: 2000, retriesTimeouts: true);
+
+    expect($policy->retryReason(1, new RedisException('Connection timed out'), 2000))->toBeNull();
+});
+
+it('does not retry a timeout when the connection leaves the timeout retry off', function (): void {
+    $policy = new ConnectRetryPolicy(retries: 2, windowMilliseconds: 6000, timeoutMilliseconds: 2000);
 
     expect($policy->retryReason(1, new RedisException('Connection timed out'), 2000))->toBeNull();
 });
 
 it('does not retry a timeout on a connection without a connect timeout, which waits for default_socket_timeout', function (): void {
-    $policy = new ConnectRetryPolicy(retries: 2, windowMilliseconds: 6000);
+    $policy = new ConnectRetryPolicy(retries: 2, windowMilliseconds: 6000, retriesTimeouts: true);
 
     expect($policy->retryReason(1, new RedisException('Connection timed out'), 60000))->toBeNull();
 });
 
 it('starts a retry after a timeout only when it can wait out the whole timeout before the window closes', function (): void {
-    $policy = new ConnectRetryPolicy(retries: 2, windowMilliseconds: 6000, timeoutMilliseconds: 2000);
+    $policy = new ConnectRetryPolicy(retries: 2, windowMilliseconds: 6000, timeoutMilliseconds: 2000, retriesTimeouts: true);
 
     expect($policy->allowsAttemptAt(3999.9, Failure::TIMED_OUT))->toBeTrue()
         ->and($policy->allowsAttemptAt(4000, Failure::TIMED_OUT))->toBeFalse()

@@ -14,9 +14,9 @@ pest()
         Str::createRandomStringsNormally();
         Sleep::fake();
 
-        // The connector remembers, for the whole process, the servers it gave up on after a timeout, and a fake server
+        // The connector remembers, for the whole process, the servers it spent a timeout retry on, and a fake server
         // can reuse an earlier test's port.
-        (new ReflectionProperty(ResilientPhpRedisConnector::class, 'gaveUpOnTimeoutAt'))->setValue(null, []);
+        (new ReflectionProperty(ResilientPhpRedisConnector::class, 'timeoutRetrySpentAt'))->setValue(null, []);
     })
     ->in(__DIR__);
 
