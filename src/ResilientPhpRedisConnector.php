@@ -236,10 +236,20 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
 
         if ($this->setupDeadline !== null) {
             $this->readTimeoutBeforeSetupDeadline = $this->effectiveReadTimeout($client->getOption(Redis::OPT_READ_TIMEOUT));
-            $left = max(self::MINIMUM_SETUP_READ_TIMEOUT, ($this->setupDeadline - $this->now()) / 1000);
 
-            $client->setOption(Redis::OPT_READ_TIMEOUT, $this->readTimeoutBeforeSetupDeadline > 0 ? min($this->readTimeoutBeforeSetupDeadline, $left) : $left);
+            $client->setOption(Redis::OPT_READ_TIMEOUT, $this->setupReadTimeout($this->setupDeadline, $this->readTimeoutBeforeSetupDeadline));
         }
+    }
+
+    /**
+     * The read timeout a setup reply gets when it must arrive before the deadline: what is left until then, at most
+     * the client's own read timeout.
+     */
+    private function setupReadTimeout(float $deadline, float $readTimeout): float
+    {
+        $left = max(self::MINIMUM_SETUP_READ_TIMEOUT, ($deadline - $this->now()) / 1000);
+
+        return $readTimeout > 0 ? min($readTimeout, $left) : $left;
     }
 
     /**
