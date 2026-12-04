@@ -154,6 +154,7 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
 
             try {
                 $client = parent::createClient($attemptConfig);
+                $this->restoreReadTimeoutAfterSetup($client);
             } catch (Throwable $e) {
                 $failedAfter = $this->now() - $attemptStartedAt;
                 $this->closeFailedClient((bool) ($attemptConfig['persistent'] ?? false));
@@ -191,9 +192,9 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
                 // The connector outlives its clients, and holding one would keep a pooled socket from its pool.
                 $this->connecting = null;
                 $this->setupDeadline = null;
+                $this->readTimeoutBeforeSetupDeadline = null;
             }
 
-            $this->restoreReadTimeoutAfterSetup($client);
             $this->reapplyNativeRetryOptions($client, $config);
 
             // The server answers again, so its next timeout is a fresh one.
@@ -321,7 +322,6 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
         }
 
         $client->setOption(Redis::OPT_READ_TIMEOUT, $this->readTimeoutBeforeSetupDeadline);
-        $this->readTimeoutBeforeSetupDeadline = null;
     }
 
     /**

@@ -213,6 +213,22 @@ it('gives a client that connected on a retry after a timeout its read timeout ba
     'none, so default_socket_timeout applies' => [null, (float) ini_get('default_socket_timeout')],
 ]);
 
+it('gives a later client its own read timeout after a retry after a timeout failed during its setup replies', function (): void {
+    // The retries' handshakes succeed, and the server resets each SELECT.
+    $server = FakeRedisServer::start(['stall', 'serve-then-reset:0', 'serve-then-reset:0', 'serve'], tls: true);
+    $reported = [];
+
+    $connector = connectorReportingTo($reported, fn (): float => 0.0);
+
+    expect(fn (): PhpRedisConnection => $connector->connect(retryingTimeouts($server, ['read_timeout' => 30.0]), []))
+        ->toThrow(RedisException::class);
+
+    $connection = $connector->connect($server->config(['read_timeout' => 0.5], tls: true), []);
+
+    expect($connection->client()->getOption(Redis::OPT_READ_TIMEOUT))->toBe(0.5)
+        ->and($server->acceptedConnections())->toBe(4);
+});
+
 it('does not retry a timeout to a server it spent its timeout retry on within the last minute, and retries again after it', function (): void {
     $server = FakeRedisServer::start(['stall', 'stall', 'stall', 'stall', 'serve'], tls: true);
     $config = retryingTimeouts($server);
