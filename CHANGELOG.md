@@ -4,6 +4,16 @@ All notable changes to `publicala/laravel-resilient-redis`.
 
 The top `## ` header is always the most recent version (`## vX.Y.Z`, exact), and that header is the source of truth the release workflow reads. Adding a new top block to this file is what cuts a release.
 
+## v3.6.0
+
+### Added
+
+- **A connection can give a connect that timed out one more attempt.** Across production applications with a 2 second `timeout`, nearly every failed connect turned out to be a single timeout that the next connect got past, while a server that was really down timed out every connect for minutes. With `connect_retry_timeouts` set to `true`, a timed-out attempt gets one retry when the connection allows retries, no earlier attempt of the same connect timed out, the retry can wait out the whole `timeout` before the retry window closes, and the process has not spent its timeout retry on the same endpoint in the last minute without a connect to it succeeding since. After a timeout, the connect's setup replies wait only until the window closes, so it gives up within about the window. The retry is spent before the wait, so overlapping connects in one process take it once, and a connect that met a timeout spends it however it ends. PHP-FPM clears that memory with each request. A recovery on the retry is reported with the reason `timed_out`. The setting is off by default, so a connect that times out still fails after one attempt.
+
+### Fixed
+
+- **A server's error reply that mentions a timeout is not a timed-out connect.** A reply such as `MASTERDOWN ... timed out` during AUTH or SELECT was reported with the reason `timed_out`. It is now `unclassified`, like the server's other error replies.
+
 ## v3.5.1
 
 ### Changed

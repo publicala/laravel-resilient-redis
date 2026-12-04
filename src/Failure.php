@@ -62,14 +62,14 @@ final class Failure
     ];
 
     /**
-     * The reason a failed connect may be retried, or null when it may not.
+     * The reason a connect that failed fast may be retried, or null when it may not.
      *
-     * A timed-out connect or TLS handshake is never retried: the server or
-     * the network is struggling, and another attempt doubles the wait.
+     * A timed-out connect or TLS handshake is not one of them: the retry
+     * policy decides on a timeout by itself.
      */
     public static function retryableConnectReason(Throwable $e): ?string
     {
-        if (! self::isFromPhpRedis($e) || Str::contains($e->getMessage(), 'timed out')) {
+        if (! self::isFromPhpRedis($e) || self::isTimeout($e)) {
             return null;
         }
 
@@ -87,7 +87,7 @@ final class Failure
      */
     public static function connectFailureReason(Throwable $e): string
     {
-        if (self::isFromPhpRedis($e) && Str::contains($e->getMessage(), 'timed out')) {
+        if (self::isTimeout($e)) {
             return self::TIMED_OUT;
         }
 
@@ -96,6 +96,15 @@ final class Failure
         }
 
         return self::retryableConnectReason($e) ?? self::UNCLASSIFIED;
+    }
+
+    /**
+     * Whether phpredis reports a connect, TLS handshake or read that timed out. A server's error reply that mentions a
+     * timeout (a proxy's or a replica's) is the server answering, not the transport timing out.
+     */
+    public static function isTimeout(Throwable $e): bool
+    {
+        return self::isFromPhpRedis($e) && ! self::isServerErrorReply($e) && Str::contains($e->getMessage(), 'timed out');
     }
 
     /**

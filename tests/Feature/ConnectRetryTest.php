@@ -42,6 +42,17 @@ function stallingClock(int $stalledReadings = PHP_INT_MAX): Closure
     };
 }
 
+/**
+ * A TLS connection to the server that turns the timeout retry on, with a 200 millisecond connect timeout.
+ *
+ * @param  array<string, mixed>  $overrides
+ * @return array<string, mixed>
+ */
+function retryingTimeouts(FakeRedisServer $server, array $overrides = []): array
+{
+    return $server->config(['timeout' => 0.2, 'connect_retry_timeouts' => true, ...$overrides], tls: true);
+}
+
 it('retries a connect whose pooled socket the server dropped, and reports the recovery', function (bool $persistent): void {
     $server = FakeRedisServer::start(['close-on-first-read', 'serve']);
     $reported = [];
@@ -121,8 +132,8 @@ it('takes the retries from redis.options over the connection itself', function (
     expect($server->acceptedConnections())->toBe(1);
 });
 
-it('does not retry a TLS handshake that times out, because the server is overloaded', function (): void {
-    $server = FakeRedisServer::start(['stall']);
+it('does not retry a TLS handshake that times out unless the connection turns the timeout retry on', function (): void {
+    $server = FakeRedisServer::start(['stall', 'serve'], tls: true);
     $reported = [];
 
     $connector = connectorReportingTo($reported);
@@ -136,6 +147,273 @@ it('does not retry a TLS handshake that times out, because the server is overloa
         ->and($reported[0]->context())->toMatchArray(['attempts' => 1, 'reason' => 'timed_out'])
         ->and($reported[0]->lastAttemptMilliseconds)->toBeGreaterThanOrEqual(150)
         ->and($reported[0]->milliseconds)->toBeGreaterThanOrEqual($reported[0]->lastAttemptMilliseconds);
+    Sleep::assertNeverSlept();
+});
+
+it('retries a TLS handshake that timed out once, and reports the recovery', function (bool $persistent): void {
+    $server = FakeRedisServer::start(['stall', 'serve'], tls: true);
+    $reported = [];
+
+    $connection = connectorReportingTo($reported)->connect(retryingTimeouts($server, ['persistent' => $persistent, 'persistent_id' => Str::random()]), []);
+
+    expect($connection->ping())->toBeTrue()
+        ->and($server->acceptedConnections())->toBe(2);
+    Sleep::assertSleptTimes(1);
+    expect($reported)->toHaveCount(1)
+        ->and($reported[0])->toBeInstanceOf(ConnectRecovered::class)
+        ->and($reported[0]->context())->toMatchArray(['attempts' => 2, 'persistent' => $persistent, 'reason' => 'timed_out']);
+})->with(['plain' => [false], 'persistent' => [true]]);
+
+it('gives up on a second timeout in the same connect, because the server is down or overloaded', function (): void {
+    $server = FakeRedisServer::start(['stall', 'stall', 'serve'], tls: true);
+    $reported = [];
+
+    $connector = connectorReportingTo($reported);
+
+    expect(fn (): PhpRedisConnection => $connector->connect(retryingTimeouts($server), []))
+        ->toThrow(ErrorException::class, 'Handshake timed out');
+
+    expect($server->acceptedConnections())->toBe(2)
+        ->and($reported)->toHaveCount(1)
+        ->and($reported[0])->toBeInstanceOf(ConnectFailed::class)
+        ->and($reported[0]->context())->toMatchArray(['attempts' => 2, 'reason' => 'timed_out'])
+        ->and($reported[0]->lastAttemptMilliseconds)->toBeGreaterThanOrEqual(150)
+        ->and($reported[0]->milliseconds)->toBeGreaterThanOrEqual($reported[0]->lastAttemptMilliseconds + 150);
+    Sleep::assertSleptTimes(1);
+});
+
+it('waits for the setup replies of a retry after a timeout only until the window closes', function (): void {
+    // The retry's handshake succeeds, and the server never answers its SELECT. Without a read timeout of its own the
+    // connection would wait for default_socket_timeout.
+    $server = FakeRedisServer::start(['stall', 'serve-then-stall:0'], tls: true);
+    $reported = [];
+
+    $connector = connectorReportingTo($reported);
+    $startedAt = microtime(true);
+
+    expect(fn (): PhpRedisConnection => $connector->connect(retryingTimeouts($server, ['connect_retry_window' => 0.8]), []))
+        ->toThrow(RedisException::class);
+
+    expect(microtime(true) - $startedAt)->toBeLessThan(1.5)
+        ->and($server->acceptedConnections())->toBe(2)
+        ->and($reported[0])->toBeInstanceOf(ConnectFailed::class)
+        ->and($reported[0]->context()['attempts'])->toBe(2);
+});
+
+it('gives a client that connected on a retry after a timeout its read timeout back', function (?float $readTimeout, float $effective): void {
+    $server = FakeRedisServer::start(['stall', 'serve'], tls: true);
+    $reported = [];
+
+    $connection = connectorReportingTo($reported)->connect(retryingTimeouts($server, ['read_timeout' => $readTimeout]), []);
+
+    expect($connection->client()->getOption(Redis::OPT_READ_TIMEOUT))->toBe($effective)
+        ->and($reported[0])->toBeInstanceOf(ConnectRecovered::class);
+})->with([
+    'a read timeout of its own' => [1.5, 1.5],
+    'none, so default_socket_timeout applies' => [null, (float) ini_get('default_socket_timeout')],
+]);
+
+it('waits for the CLIENT SETNAME of a retry after a timeout only until the window closes, though Laravel gives the client its read timeout back before it', function (): void {
+    // The retry's handshake succeeds, the server answers its SELECT and never answers its CLIENT SETNAME.
+    $server = FakeRedisServer::start(['stall', 'serve-then-stall:1'], tls: true);
+    $reported = [];
+
+    $connector = connectorReportingTo($reported);
+    $startedAt = microtime(true);
+
+    expect(fn (): PhpRedisConnection => $connector->connect(retryingTimeouts($server, ['connect_retry_window' => 0.8, 'read_timeout' => 5.0, 'name' => 'worker']), []))
+        ->toThrow(RedisException::class);
+
+    expect(microtime(true) - $startedAt)->toBeLessThan(1.5)
+        ->and($server->commands())->toBe(['SELECT 0', 'CLIENT SETNAME worker'])
+        ->and($reported[0])->toBeInstanceOf(ConnectFailed::class)
+        ->and($reported[0]->context()['attempts'])->toBe(2);
+});
+
+it('names a client that connected on a retry after a timeout, and gives it its read timeout back', function (): void {
+    $server = FakeRedisServer::start(['stall', 'serve'], tls: true);
+    $reported = [];
+
+    $connection = connectorReportingTo($reported)->connect(retryingTimeouts($server, ['read_timeout' => 1.5, 'name' => 'worker']), []);
+
+    expect($connection->client()->getOption(Redis::OPT_READ_TIMEOUT))->toBe(1.5)
+        ->and($server->commands())->toBe(['SELECT 0', 'CLIENT SETNAME worker'])
+        ->and($reported[0])->toBeInstanceOf(ConnectRecovered::class);
+});
+
+it('gives a later client its own read timeout after a retry after a timeout failed during its setup replies', function (): void {
+    // The retries' handshakes succeed, and the server resets each SELECT.
+    $server = FakeRedisServer::start(['stall', 'serve-then-reset:0', 'serve-then-reset:0', 'serve'], tls: true);
+    $reported = [];
+
+    $connector = connectorReportingTo($reported, fn (): float => 0.0);
+
+    expect(fn (): PhpRedisConnection => $connector->connect(retryingTimeouts($server, ['read_timeout' => 30.0]), []))
+        ->toThrow(RedisException::class);
+
+    $connection = $connector->connect($server->config(['read_timeout' => 0.5], tls: true), []);
+
+    expect($connection->client()->getOption(Redis::OPT_READ_TIMEOUT))->toBe(0.5)
+        ->and($server->acceptedConnections())->toBe(4);
+});
+
+it('does not retry a timeout to a server it spent its timeout retry on within the last minute, and retries again after it', function (): void {
+    $server = FakeRedisServer::start(['stall', 'stall', 'stall', 'stall', 'serve'], tls: true);
+    $config = retryingTimeouts($server);
+    $reported = [];
+    $now = 0.0;
+
+    $connector = connectorReportingTo($reported, function () use (&$now): float {
+        return $now;
+    });
+
+    expect(fn (): PhpRedisConnection => $connector->connect($config, []))->toThrow(ErrorException::class, 'Handshake timed out');
+
+    // Each connect that gives up after a timeout starts the minute again.
+    $now = 59_999.0;
+
+    expect(fn (): PhpRedisConnection => $connector->connect($config, []))->toThrow(ErrorException::class, 'Handshake timed out')
+        ->and($server->acceptedConnections())->toBe(3);
+
+    $now += 60_000.0;
+
+    expect($connector->connect($config, [])->ping())->toBeTrue()
+        ->and($server->acceptedConnections())->toBe(5)
+        ->and(collect($reported)->map(fn (object $event): array => [$event::class, $event->context()['attempts']])->all())->toBe([
+            [ConnectFailed::class, 2],
+            [ConnectFailed::class, 1],
+            [ConnectRecovered::class, 2],
+        ]);
+});
+
+it('spends the timeout retry even when a later attempt of the same connect fails another way', function (): void {
+    $server = FakeRedisServer::start(['stall', 'reset-on-first-read', 'reset-on-first-read', 'stall', 'serve'], tls: true);
+    $config = retryingTimeouts($server);
+    $reported = [];
+
+    $connector = connectorReportingTo($reported, fn (): float => 0.0);
+
+    expect(fn (): PhpRedisConnection => $connector->connect($config, []))->toThrow(ErrorException::class, 'Connection reset by peer');
+    expect(fn (): PhpRedisConnection => $connector->connect($config, []))->toThrow(ErrorException::class, 'Handshake timed out');
+
+    expect($server->acceptedConnections())->toBe(4)
+        ->and(collect($reported)->map(fn (object $event): array => [$event->context()['attempts'], $event->reason])->all())->toBe([
+            [3, 'connection_reset'],
+            [1, 'timed_out'],
+        ]);
+});
+
+it('spends the timeout retry before the wait, so a connect to the same server meanwhile does not take another', function (): void {
+    $server = FakeRedisServer::start(['stall', 'stall', 'serve'], tls: true);
+    $config = retryingTimeouts($server);
+    $reported = [];
+    $overlapping = null;
+
+    $connector = connectorReportingTo($reported, fn (): float => 0.0);
+
+    Sleep::whenFakingSleep(function () use ($connector, $config, &$overlapping): void {
+        $overlapping ??= rescue(fn (): PhpRedisConnection => $connector->connect($config, []), fn (Throwable $e): Throwable => $e, false);
+    });
+
+    expect($connector->connect($config, [])->ping())->toBeTrue()
+        ->and($overlapping)->toBeInstanceOf(ErrorException::class)
+        ->and($server->acceptedConnections())->toBe(3)
+        ->and(collect($reported)->map(fn (object $event): array => [$event::class, $event->context()['attempts']])->all())->toBe([
+            [ConnectFailed::class, 1],
+            [ConnectRecovered::class, 2],
+        ]);
+});
+
+it('retries a timeout again once a connect to the server succeeds', function (): void {
+    $server = FakeRedisServer::start(['stall', 'stall', 'serve', 'stall', 'serve'], tls: true);
+    $config = retryingTimeouts($server);
+    $reported = [];
+
+    $connector = connectorReportingTo($reported, fn (): float => 0.0);
+
+    expect(fn (): PhpRedisConnection => $connector->connect($config, []))->toThrow(ErrorException::class, 'Handshake timed out');
+
+    expect($connector->connect($config, [])->ping())->toBeTrue()
+        ->and($connector->connect($config, [])->ping())->toBeTrue()
+        ->and($server->acceptedConnections())->toBe(5)
+        ->and(end($reported))->toBeInstanceOf(ConnectRecovered::class);
+});
+
+it('remembers a timeout per server', function (): void {
+    $down = FakeRedisServer::start(['stall', 'stall'], tls: true);
+    $up = FakeRedisServer::start(['stall', 'serve'], tls: true);
+    $reported = [];
+
+    $connector = connectorReportingTo($reported, fn (): float => 0.0);
+
+    expect(fn (): PhpRedisConnection => $connector->connect(retryingTimeouts($down), []))
+        ->toThrow(ErrorException::class, 'Handshake timed out');
+
+    expect($connector->connect(retryingTimeouts($up), [])->ping())->toBeTrue()
+        ->and($up->acceptedConnections())->toBe(2);
+});
+
+it('remembers a timeout per endpoint, however the connection writes its TLS scheme', function (): void {
+    $server = FakeRedisServer::start(['stall', 'stall', 'stall', 'serve'], tls: true);
+    $reported = [];
+
+    $connector = connectorReportingTo($reported, fn (): float => 0.0);
+
+    expect(fn (): PhpRedisConnection => $connector->connect(retryingTimeouts($server), []))
+        ->toThrow(ErrorException::class, 'Handshake timed out');
+
+    expect(fn (): PhpRedisConnection => $connector->connect(retryingTimeouts($server, ['host' => '127.0.0.1', 'scheme' => 'tls']), []))
+        ->toThrow(ErrorException::class, 'Handshake timed out');
+
+    expect($server->acceptedConnections())->toBe(3);
+});
+
+it('forgets the servers whose minute ran out once any connect succeeds', function (): void {
+    $first = FakeRedisServer::start(['stall', 'stall'], tls: true);
+    $second = FakeRedisServer::start(['stall', 'stall'], tls: true);
+    $third = FakeRedisServer::start(['serve'], tls: true);
+    $reported = [];
+    $now = 0.0;
+
+    $connector = connectorReportingTo($reported, function () use (&$now): float {
+        return $now;
+    });
+
+    foreach ([$first, $second] as $server) {
+        expect(fn (): PhpRedisConnection => $connector->connect(retryingTimeouts($server), []))->toThrow(ErrorException::class);
+    }
+
+    $now = 60_000.0;
+    $connector->connect(retryingTimeouts($third), []);
+
+    expect((new ReflectionProperty(ResilientPhpRedisConnector::class, 'timeoutRetrySpentAt'))->getValue())->toBe([]);
+});
+
+it('does not take a server error reply that mentions a timeout for a timed-out connect', function (): void {
+    $server = FakeRedisServer::start(['error:MASTERDOWN upstream timed out', 'serve']);
+    $reported = [];
+
+    $connector = connectorReportingTo($reported);
+
+    expect(fn (): PhpRedisConnection => $connector->connect($server->config(['connect_retry_timeouts' => true]), []))
+        ->toThrow(RedisException::class, 'MASTERDOWN upstream timed out');
+
+    expect($server->acceptedConnections())->toBe(1)
+        ->and($reported[0]->context())->toMatchArray(['attempts' => 1, 'reason' => 'unclassified']);
+});
+
+it('does not retry a timeout when the retry could not wait out the timeout before the window closes', function (): void {
+    $server = FakeRedisServer::start(['stall', 'serve'], tls: true);
+    $reported = [];
+
+    // The wait before the retry is 100 to 200 milliseconds, and the retry may take the whole 200 millisecond timeout.
+    $connector = connectorReportingTo($reported, fn (): float => 0.0);
+
+    expect(fn (): PhpRedisConnection => $connector->connect(retryingTimeouts($server, ['connect_retry_window' => 0.3]), []))
+        ->toThrow(ErrorException::class, 'Handshake timed out');
+
+    expect($server->acceptedConnections())->toBe(1)
+        ->and($reported[0]->context())->toMatchArray(['attempts' => 1, 'reason' => 'timed_out']);
     Sleep::assertNeverSlept();
 });
 

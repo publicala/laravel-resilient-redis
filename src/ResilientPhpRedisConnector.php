@@ -17,9 +17,10 @@ use Throwable;
 
 /**
  * A phpredis connector that retries a connect which fails fast, the way a
- * dropped pooled socket or a reset TLS handshake does. createClient()
- * makes every connect: the first one, and each reconnect after a
- * connection loses the server.
+ * dropped pooled socket or a reset TLS handshake does, and, when the
+ * connection opts in, one that times out once. createClient() makes every
+ * connect: the first one, and each reconnect after a connection loses the
+ * server.
  */
 final class ResilientPhpRedisConnector extends PhpRedisConnector
 {
@@ -33,6 +34,38 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
      * The read timeout, in seconds, for the AUTH phpredis may send while it closes a failed attempt's socket.
      */
     private const float CLOSE_READ_TIMEOUT = 0.1;
+
+    /**
+     * How long, in milliseconds, a timed-out attempt is not retried after this process spent its timeout retry on the same
+     * server. A long-running process then pays one extra attempt a minute while the server is down, not one per connect.
+     */
+    private const float TIMEOUT_COOLDOWN_MILLISECONDS = 60_000.0;
+
+    /**
+     * The shortest read timeout, in seconds, a retry after a timeout gives its setup replies, so a retry that starts at the
+     * end of the window still gets an answer from a healthy server.
+     */
+    private const float MINIMUM_SETUP_READ_TIMEOUT = 0.1;
+
+    /**
+     * When this process last spent a timeout retry on each server (its endpoint and port), or gave up on a connect to it
+     * that timed out, on the connector's clock. Static, so a queue worker or an Octane worker keeps it across the
+     * containers it boots. PHP-FPM clears it with each request.
+     *
+     * @var array<string, float>
+     */
+    private static array $timeoutRetrySpentAt = [];
+
+    /**
+     * When the setup replies (AUTH, SELECT, CLIENT SETNAME) of the attempt in progress must have arrived, on the
+     * connector's clock, or null when they get the connection's read timeout.
+     */
+    private ?float $setupDeadline = null;
+
+    /**
+     * The read timeout the attempt in progress had before the setup deadline shortened it.
+     */
+    private ?float $readTimeoutBeforeSetupDeadline = null;
 
     /**
      * The client the attempt in progress connects, which Laravel's createClient() does not hand back when it throws.
@@ -105,27 +138,42 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
         $lastFailure = null;
         $lastFailedAfter = 0.0;
         $lastReason = null;
+        $timedOut = false;
         $attemptConfig = $config;
 
         for ($attempt = 1; ; $attempt++) {
             $attemptStartedAt = $this->now();
 
             // A sleep can overrun its delay, so every retry checks the window at the moment it starts.
-            if ($lastFailure instanceof Throwable && ! $policy->allowsAttemptAt($attemptStartedAt - $firstAttemptAt)) {
-                $this->giveUp($lastFailure, $config, $attempt - 1, $attemptStartedAt - $firstAttemptAt, $lastFailedAfter);
+            if ($lastFailure instanceof Throwable && ! $policy->allowsAttemptAt($attemptStartedAt - $firstAttemptAt, $lastReason)) {
+                $this->giveUp($lastFailure, $config, $attempt - 1, $attemptStartedAt - $firstAttemptAt, $lastFailedAfter, $timedOut);
             }
 
+            // Once this connect met a timeout, an attempt waits for its setup replies only for what is left of the window.
+            $this->setupDeadline = $timedOut ? $firstAttemptAt + $policy->windowMilliseconds : null;
+
             try {
-                $client = parent::createClient($attemptConfig);
+                // Laravel gives the client its configured read timeout back before CLIENT SETNAME, so an attempt held to the
+                // window sends that command itself.
+                $client = parent::createClient($this->setupDeadline === null ? $attemptConfig : Arr::except($attemptConfig, 'name'));
+                $this->finishSetup($client, $attemptConfig);
             } catch (Throwable $e) {
                 $failedAfter = $this->now() - $attemptStartedAt;
                 $this->closeFailedClient((bool) ($attemptConfig['persistent'] ?? false));
 
-                $reason = $policy->retryReason($attempt, $e, $failedAfter);
+                // A timeout follows one when this connect met one before, or the process spent its timeout retry on the server.
+                $timedOutBefore = $timedOut || (Failure::isTimeout($e) && $this->spentTimeoutRetryRecently($config));
+                $reason = $policy->retryReason($attempt, $e, $failedAfter, $timedOutBefore);
                 $delay = $reason === null ? null : $policy->backoffMilliseconds($attempt);
+                $timedOut = $timedOut || Failure::isTimeout($e);
 
-                if ($delay === null || ! $policy->allowsAttemptAt($this->now() - $firstAttemptAt + $delay)) {
-                    $this->giveUp($e, $config, $attempt, $this->now() - $firstAttemptAt, $failedAfter);
+                if ($delay === null || ! $policy->allowsAttemptAt($this->now() - $firstAttemptAt + $delay, $reason)) {
+                    $this->giveUp($e, $config, $attempt, $this->now() - $firstAttemptAt, $failedAfter, $timedOut);
+                }
+
+                // Spent before the wait, so a connect to the same server that starts meanwhile finds it spent.
+                if ($reason === Failure::TIMED_OUT) {
+                    $this->spendTimeoutRetry($config);
                 }
 
                 Sleep::for($delay)->milliseconds();
@@ -145,9 +193,17 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
             } finally {
                 // The connector outlives its clients, and holding one would keep a pooled socket from its pool.
                 $this->connecting = null;
+                $this->setupDeadline = null;
+                $this->readTimeoutBeforeSetupDeadline = null;
             }
 
             $this->reapplyNativeRetryOptions($client, $config);
+
+            // The server answers again, so its next timeout is a fresh one.
+            if (self::$timeoutRetrySpentAt !== []) {
+                unset(self::$timeoutRetrySpentAt[$this->server($config)]);
+                $this->forgetExpiredTimeoutRetries();
+            }
 
             if ($lastReason !== null && $this->report instanceof Closure) {
                 ($this->report)(new ConnectRecovered(
@@ -179,6 +235,32 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
         if ((bool) ($config['persistent'] ?? false)) {
             $client->setOption(Redis::OPT_READ_TIMEOUT, $this->effectiveReadTimeout($config['read_timeout'] ?? 0));
         }
+
+        if ($this->setupDeadline !== null) {
+            $this->readTimeoutBeforeSetupDeadline = $this->effectiveReadTimeout($client->getOption(Redis::OPT_READ_TIMEOUT));
+
+            $client->setOption(Redis::OPT_READ_TIMEOUT, $this->setupReadTimeout($this->setupDeadline, $this->readTimeoutBeforeSetupDeadline));
+        }
+    }
+
+    /**
+     * The read timeout a setup reply gets when it must arrive before the deadline: what is left until then, at most
+     * the client's own read timeout.
+     */
+    private function setupReadTimeout(float $deadline, float $readTimeout): float
+    {
+        $left = max(self::MINIMUM_SETUP_READ_TIMEOUT, ($deadline - $this->now()) / 1000);
+
+        return $readTimeout > 0 ? min($readTimeout, $left) : $left;
+    }
+
+    /**
+     * @param  array<string, mixed>  $config
+     */
+    private function server(array $config): string
+    {
+        // The endpoint phpredis connects to, so a host written as "tls://cache" and one with a "tls" scheme share it.
+        return $this->formatHost($config).':'.($config['port'] ?? '');
     }
 
     /**
@@ -186,8 +268,13 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
      *
      * @param  array<string, mixed>  $config
      */
-    private function giveUp(Throwable $e, array $config, int $attempts, float $milliseconds, float $lastAttemptMilliseconds): never
+    private function giveUp(Throwable $e, array $config, int $attempts, float $milliseconds, float $lastAttemptMilliseconds, bool $timedOut): never
     {
+        // A connect that met a timeout on any attempt, whatever ended it, holds back the next timeout's retry.
+        if ($timedOut) {
+            $this->spendTimeoutRetry($config);
+        }
+
         if ($this->report instanceof Closure) {
             ($this->report)(new ConnectFailed(
                 host: (string) $config['host'],
@@ -202,6 +289,61 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
         }
 
         throw $e;
+    }
+
+    /**
+     * Whether this process spent its timeout retry on the connection's server within the cooldown, and no connect to it succeeded since.
+     *
+     * @param  array<string, mixed>  $config
+     */
+    private function spentTimeoutRetryRecently(array $config): bool
+    {
+        $this->forgetExpiredTimeoutRetries();
+
+        return isset(self::$timeoutRetrySpentAt[$this->server($config)]);
+    }
+
+    /**
+     * @param  array<string, mixed>  $config
+     */
+    private function spendTimeoutRetry(array $config): void
+    {
+        self::$timeoutRetrySpentAt[$this->server($config)] = $this->now();
+    }
+
+    /**
+     * Drop the servers whose cooldown ran out, so a worker that met many of them does not keep them all.
+     */
+    private function forgetExpiredTimeoutRetries(): void
+    {
+        $now = $this->now();
+
+        self::$timeoutRetrySpentAt = array_filter(
+            self::$timeoutRetrySpentAt,
+            fn (float $spentAt): bool => $now - $spentAt < self::TIMEOUT_COOLDOWN_MILLISECONDS,
+        );
+    }
+
+    /**
+     * Name a client whose setup replies must arrive before the window closes, under that limit, and give it its read timeout back.
+     *
+     * @param  array<string, mixed>  $config
+     */
+    private function finishSetup(Redis $client, array $config): void
+    {
+        $deadline = $this->setupDeadline;
+        $readTimeout = $this->readTimeoutBeforeSetupDeadline;
+
+        if ($deadline === null || $readTimeout === null) {
+            return;
+        }
+
+        if (! empty($config['name'])) {
+            $client->setOption(Redis::OPT_READ_TIMEOUT, $this->setupReadTimeout($deadline, $readTimeout));
+            $client->client('SETNAME', $config['name']);
+        }
+
+        $client->setOption(Redis::OPT_READ_TIMEOUT, $readTimeout);
     }
 
     /**

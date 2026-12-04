@@ -6,7 +6,7 @@
 
 A managed Redis or Valkey drops connections now and then: a pooled socket goes stale, a TLS handshake gets reset, a failover moves the primary. Laravel retries a read that loses its connection mid-command (on 13.28 and later), but it never retries the **connect** itself, so the request, job or Horizon worker that happened to open the connection fails.
 
-This package retries a phpredis connect that fails fast and transiently, and recovers a command that loses its connection on every Laravel version it supports. Install it and every standalone phpredis connection uses it. No code changes.
+This package retries a phpredis connect that fails fast and transiently, and, when a connection opts in, one that times out once. It recovers a command that loses its connection on every Laravel version it supports. Install it and every standalone phpredis connection uses it. No code changes.
 
 ```bash
 composer require publicala/laravel-resilient-redis
@@ -29,12 +29,25 @@ The forms above are matched by their message, so a lasting misconfiguration that
 
 The package **never retries** these failures:
 
-- **A timeout.** A connect or TLS handshake that timed out may be lost packets, but it is also what an overloaded server or TLS frontend produces, and there another attempt doubles the wait and adds a handshake to the pile.
+- **A timeout.** A connect or TLS handshake that timed out may be lost packets, but it is also what an overloaded server or TLS frontend produces, and there another attempt doubles the wait and adds a handshake to the pile. A connection can opt in to one retry of a timeout (below).
 - **A stall.** A failure that took a second or more (a server that accepts the socket and never answers) would only stall again. Two exceptions: a DNS failure, since the resolver takes its own timeout to fail, and a pooled socket whose server went silent (below). Both may be retried whatever their duration, within the window below.
 - **A configuration error.** Wrong credentials (`WRONGPASS`, `NOAUTH`), a certificate that does not verify, a server that does not speak TLS, a host name that does not exist.
 - **Anything else.** A failure the package cannot name is rethrown as is.
 
 No attempt starts 6 seconds or more after the first one began. A resolver that times out after 5 seconds gets one retry, a slower one gets none, and a resolver that fails fast gets up to two.
+
+### Retries a connect that timed out, once, when the connection opts in
+
+A connect or TLS handshake that times out once in a while met a lost packet or a busy moment, and a fresh attempt usually gets through. One that times out again meets a server or a network that is down, where every retry adds to the wait and another handshake to an overloaded frontend. A connection that sets `connect_retry_timeouts` to `true` gives an attempt that timed out one more attempt, after the same random wait, when all of these hold:
+
+- The connection allows retries (`connect_retries` above 0).
+- No earlier attempt of the same connect timed out.
+- The retry can wait out the whole connect `timeout` before the window closes. A `timeout` of 3 seconds or more leaves no room for it with the default window, and a `timeout` of `0`, which waits for `default_socket_timeout`, gets none.
+- This PHP process has not spent its timeout retry on the same endpoint (the host as phpredis connects to it, with its scheme, and the port) in the last minute, or a connect to it succeeded since.
+
+Once a connect met a timeout, its later attempts wait for their setup replies (AUTH, SELECT, CLIENT SETNAME) only until the window closes, at least 0.1 seconds, and a client that connects gets its own read timeout back. A connect that took the timeout retry therefore gives up within about the window: with the defaults, after about 4.2 seconds when both handshakes time out, and by about 6 seconds when the retry connects and the server then stops answering.
+
+The last rule keeps an outage cheap where PHP keeps a process across its work. The retry is spent when it is granted, before the wait, so another connect to the same endpoint in the same process meanwhile does not take one, and a connect that met a timeout and then failed another way spends it too. A queue worker, Horizon, Octane or a long-running command then fails its next connects to that endpoint after one attempt, and each connect that gives up after a timeout starts the minute again, so while the server stays down the process pays the extra attempt at most once a minute. PHP-FPM clears that memory with each request, and a scheduled command starts without it, so each of those that meets a server that is down retries its first timeout. A server's error reply that mentions a timeout is the server answering, and is never taken for a timed-out connect. A recovery on the retry is reported with the reason `timed_out`.
 
 ### Retries a pooled socket whose server went silent
 
@@ -80,7 +93,7 @@ redis.command.recovered {"connection":"cache","command":"get","milliseconds":12,
 redis.rebuild.failed {"connection":"cache","reason":"connection_reset"}
 ```
 
-The events carry a reason code, never the exception text, arguments or credentials. A failed connect's reason is `timed_out` for a connect, TLS handshake or read that timed out with that text, a retry reason for a failure the retry recognizes, and `unclassified` otherwise. phpredis reports a read that times out during `AUTH` or `SELECT` as a read error, so `lastAttemptMilliseconds`, the length of the last attempt, tells a timeout apart from a fast failure. `milliseconds` runs from the first attempt to the end of the last one. `persistent` is the connection's setting, also when a recovery connected on the retry's own socket. A failing listener is reported and never changes the outcome of the Redis call.
+The events carry a reason code, never the exception text, arguments or credentials. A failed connect's reason is `timed_out` for a connect, TLS handshake or read that timed out with that text, and so is a recovery's when the attempt before it timed out, a retry reason for a failure the retry recognizes, and `unclassified` otherwise. phpredis reports a read that times out during `AUTH` or `SELECT` as a read error, so `lastAttemptMilliseconds`, the length of the last attempt, tells a timeout apart from a fast failure. `milliseconds` runs from the first attempt to the end of the last one. `persistent` is the connection's setting, also when a recovery connected on the retry's own socket. A failing listener is reported and never changes the outcome of the Redis call.
 
 ## Replacing a custom connector
 
@@ -100,6 +113,7 @@ The defaults need no configuration. To tune the connect retry, set these keys on
         'timeout' => (float) env('REDIS_TIMEOUT', 2.0),
         'connect_retries' => 2,          // attempts after the first one, 0 turns the retry off
         'connect_retry_window' => 6.0,   // seconds after the first attempt within which a retry may start
+        'connect_retry_timeouts' => false, // true gives a timed-out connect one more attempt
     ],
 ],
 ```
