@@ -49,7 +49,8 @@ final class TimeoutRetryCooldown
     ) {}
 
     /**
-     * Whether the retry was spent on the server within the last minute, and no connect to it succeeded since.
+     * Whether this process spent the retry on the server within the last minute and none of its connects to it succeeded
+     * since, or the server's file says a process sharing the cooldown did and no connect removed the file.
      */
     public function spentRecently(string $server, float $now, bool $shared): bool
     {
@@ -151,32 +152,38 @@ final class TimeoutRetryCooldown
     private function privateDirectory(bool $create): ?string
     {
         $directory = $this->directoryPath();
+        $user = $this->effectiveUser();
+        $parent = @stat(dirname($directory));
+
+        // Whoever can write to the parent can swap the directory for another, unless the sticky bit leaves that to the
+        // directory's owner and the parent's, which must be trusted then too.
+        $parentIsSafe = $parent !== false
+            && in_array($parent['uid'], [0, $user], true)
+            && (($parent['mode'] & 0022) === 0 || ($parent['mode'] & 01000) !== 0);
+
         $stat = $this->stat($directory);
 
         // Another process may create it first, so it is checked however it came to exist.
-        if ($stat === null && $create) {
+        if ($stat === null && $create && $parentIsSafe && $user !== null) {
             @mkdir($directory, 0700);
             $stat = $this->stat($directory);
         }
 
-        $parent = $stat === null ? false : @stat(dirname($directory));
-
-        // Whoever can write to the parent can swap the directory for another, unless the sticky bit leaves that to the
-        // directory's owner and the parent's, which must be trusted then too.
-        return $stat !== null
+        return $parentIsSafe
+            && $stat !== null
             && ($stat['mode'] & 0170000) === 0040000
             && ($stat['mode'] & 0077) === 0
-            && $stat['uid'] === $this->effectiveUser()
-            && $parent !== false
-            && in_array($parent['uid'], [0, $stat['uid']], true)
-            && (($parent['mode'] & 0022) === 0 || ($parent['mode'] & 01000) !== 0)
+            && $stat['uid'] === $user
                 ? $directory
                 : null;
     }
 
+    /**
+     * Without its trailing slash, which would make lstat() follow a link at the end of the path.
+     */
     private function directoryPath(): string
     {
-        return $this->directory ?? sys_get_temp_dir().'/laravel-resilient-redis-'.$this->effectiveUser();
+        return $this->directory !== null ? mb_rtrim($this->directory, '/') : sys_get_temp_dir().'/laravel-resilient-redis-'.$this->effectiveUser();
     }
 
     /**

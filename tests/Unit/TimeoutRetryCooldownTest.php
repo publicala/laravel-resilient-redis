@@ -112,6 +112,9 @@ it('removes nothing through a directory that is a link', function (): void {
     try {
         (new TimeoutRetryCooldown(cooldownDirectory()))->clear('tls://cache.example.com:6379', 0.0, shared: true);
 
+        // With a trailing slash, lstat() would describe the link's target.
+        (new TimeoutRetryCooldown(cooldownDirectory().'/'))->clear('tls://cache.example.com:6379', 0.0, shared: true);
+
         expect(file_exists(markerOf($elsewhere, 'tls://cache.example.com:6379')))->toBeTrue();
     } finally {
         File::delete(cooldownDirectory());
