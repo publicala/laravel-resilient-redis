@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Publicala\ResilientRedis;
 
 use Closure;
-use Illuminate\Support\Facades\File;
 use Throwable;
 
 /**
@@ -137,16 +136,17 @@ final class TimeoutRetryCooldown
             // A connect that succeeds usually finds no marker, and this lookup is all it pays.
             $marker = $this->stat($path);
 
-            // Through a link in the path, the delete would remove a file elsewhere, so the directory must be the private one.
+            // Through a link in the path, unlink() would remove a file elsewhere, so the directory must be the private one.
+            // The cooldown runs inside a connect, which needs no application container, so it does not go through a facade.
             if ($marker !== null && $this->isRegularFile($marker) && $this->privateDirectory(create: false) !== null) {
-                File::delete($path);
+                @unlink($path);
             }
         });
     }
 
     /**
-     * The marker directory, when the effective user owns it, nobody else can enter it, it is no link, and it sits in a
-     * parent where nobody else can replace it. Null otherwise, or when it cannot be created.
+     * The marker directory, when it is a directory (not a link to one) that the effective user owns and nobody else can
+     * enter, in a parent where nobody but that user or root can rename it. Null otherwise, or when it cannot be created.
      */
     private function privateDirectory(bool $create): ?string
     {
@@ -161,11 +161,15 @@ final class TimeoutRetryCooldown
 
         $parent = $stat === null ? false : @stat(dirname($directory));
 
+        // Whoever can write to the parent can swap the directory for another, unless the sticky bit leaves that to the
+        // directory's owner and the parent's, which must be trusted then too.
         return $stat !== null
+            && ($stat['mode'] & 0170000) === 0040000
             && ($stat['mode'] & 0077) === 0
             && $stat['uid'] === $this->effectiveUser()
             && $parent !== false
-            && (($parent['mode'] & 0002) === 0 || ($parent['mode'] & 01000) !== 0)
+            && in_array($parent['uid'], [0, $stat['uid']], true)
+            && (($parent['mode'] & 0022) === 0 || ($parent['mode'] & 01000) !== 0)
                 ? $directory
                 : null;
     }
@@ -176,12 +180,12 @@ final class TimeoutRetryCooldown
     }
 
     /**
-     * The user this process runs as. Without the posix extension, the owner of the running script, which a directory
-     * created by another user then fails to match, so sharing turns off rather than trusting it.
+     * The user this process runs as, or null without the posix extension, which no directory's owner matches, so the
+     * cooldown is not shared.
      */
-    private function effectiveUser(): int
+    private function effectiveUser(): ?int
     {
-        return function_exists('posix_geteuid') ? posix_geteuid() : (int) getmyuid();
+        return function_exists('posix_geteuid') ? posix_geteuid() : null;
     }
 
     private function markerPath(string $directory, string $server): string

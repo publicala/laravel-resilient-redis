@@ -412,7 +412,7 @@ it('forgets the servers whose minute ran out once any connect succeeds', functio
 });
 
 it('shares a spent timeout retry with the PHP processes that share its temporary directory, as PHP-FPM requests do', function (): void {
-    $server = FakeRedisServer::start(['stall', 'stall', 'stall', 'stall', 'serve'], tls: true);
+    $server = FakeRedisServer::start(['stall', 'stall', 'stall', 'stall', 'stall', 'serve'], tls: true);
     $config = retryingTimeouts($server);
     $reported = [];
     $wall = 1_000;
@@ -429,13 +429,44 @@ it('shares a spent timeout retry with the PHP processes that share its temporary
 
     expect(fn (): PhpRedisConnection => $connector->connect($config, []))->toThrow(ErrorException::class, 'Handshake timed out');
 
+    // A minute and a second after the first spend, the second request's give-up still holds the retry back.
+    forgetTimeoutRetries();
+    $wall += 1;
+
+    expect(fn (): PhpRedisConnection => $connector->connect($config, []))->toThrow(ErrorException::class, 'Handshake timed out');
+
     forgetTimeoutRetries();
     $wall += 61;
 
     expect($connector->connect($config, [])->ping())->toBeTrue()
-        ->and($server->acceptedConnections())->toBe(5)
+        ->and($server->acceptedConnections())->toBe(6)
         ->and(collect($reported)->map(fn (object $event): array => [$event::class, $event->context()['attempts']])->all())->toBe([
             [ConnectFailed::class, 2],
+            [ConnectFailed::class, 1],
+            [ConnectFailed::class, 1],
+            [ConnectRecovered::class, 2],
+        ]);
+});
+
+it('shares the timeout retry before the wait, so a request that times out meanwhile does not take another', function (): void {
+    $server = FakeRedisServer::start(['stall', 'stall', 'serve'], tls: true);
+    $config = retryingTimeouts($server);
+    $reported = [];
+    $overlapping = null;
+
+    $connector = connectorReportingTo($reported);
+
+    Sleep::whenFakingSleep(function () use ($connector, $config, &$overlapping): void {
+        if ($overlapping === null) {
+            forgetTimeoutRetries();
+            $overlapping = rescue(fn (): PhpRedisConnection => $connector->connect($config, []), fn (Throwable $e): Throwable => $e, false);
+        }
+    });
+
+    expect($connector->connect($config, [])->ping())->toBeTrue()
+        ->and($overlapping)->toBeInstanceOf(ErrorException::class)
+        ->and($server->acceptedConnections())->toBe(3)
+        ->and(collect($reported)->map(fn (object $event): array => [$event::class, $event->context()['attempts']])->all())->toBe([
             [ConnectFailed::class, 1],
             [ConnectRecovered::class, 2],
         ]);
@@ -519,17 +550,22 @@ it('keeps the cooldown to the process when the shared directory is not a private
 
         return $parent.'/shared/markers';
     },
+    'in a parent where a group can replace it' => function (string $parent): string {
+        mkdir($parent.'/shared');
+        chmod($parent.'/shared', 0770);
+
+        return $parent.'/shared/markers';
+    },
     'under a parent that does not exist' => fn (string $parent): string => $parent.'/missing/markers',
 ]);
 
-it('keeps the cooldown to the process when another user owns the shared directory', function (): void {
+it('keeps the cooldown to the process when another user owns the shared directory or its parent', function (Closure $directory): void {
     $server = FakeRedisServer::start(['stall', 'stall', 'stall', 'serve'], tls: true);
     $config = retryingTimeouts($server);
     $reported = [];
 
     mkdir(cooldownDirectory(), 0700);
-    chown(cooldownDirectory(), 65534);
-    $connector = connectorReportingTo($reported);
+    $connector = connectorReportingTo($reported, cooldown: new TimeoutRetryCooldown($directory(cooldownDirectory())));
 
     expect(fn (): PhpRedisConnection => $connector->connect($config, []))->toThrow(ErrorException::class, 'Handshake timed out');
 
@@ -538,7 +574,21 @@ it('keeps the cooldown to the process when another user owns the shared director
     expect($connector->connect($config, [])->ping())->toBeTrue()
         ->and(markersUnder(cooldownDirectory()))->toBe([])
         ->and(end($reported))->toBeInstanceOf(ConnectRecovered::class);
-})->skip(posix_geteuid() !== 0, 'Only root can give a directory to another user.');
+})->with([
+    'the directory' => function (string $parent): string {
+        mkdir($parent.'/markers', 0700);
+        chown($parent.'/markers', 65534);
+
+        return $parent.'/markers';
+    },
+    'its parent, which only the sticky bit protects' => function (string $parent): string {
+        mkdir($parent.'/shared');
+        chmod($parent.'/shared', 01777);
+        chown($parent.'/shared', 65534);
+
+        return $parent.'/shared/markers';
+    },
+])->skip(! function_exists('posix_geteuid') || posix_geteuid() !== 0, 'Only root can give a directory to another user.');
 
 it('never lets the shared cooldown change how a connect ends', function (): void {
     $server = FakeRedisServer::start(['stall', 'stall', 'stall', 'serve'], tls: true);
