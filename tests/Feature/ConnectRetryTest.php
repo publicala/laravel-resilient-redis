@@ -12,6 +12,7 @@ use Publicala\ResilientRedis\Events\ConnectRecovered;
 use Publicala\ResilientRedis\ResilientPhpRedisConnection;
 use Publicala\ResilientRedis\ResilientPhpRedisConnector;
 use Publicala\ResilientRedis\Tests\Support\FakeRedisServer;
+use Publicala\ResilientRedis\TimeoutRetryCooldown;
 
 /**
  * @param  list<object>  $reported
@@ -386,7 +387,7 @@ it('forgets the servers whose minute ran out once any connect succeeds', functio
     $now = 60_000.0;
     $connector->connect(retryingTimeouts($third), []);
 
-    expect((new ReflectionProperty(ResilientPhpRedisConnector::class, 'timeoutRetrySpentAt'))->getValue())->toBe([]);
+    expect((new ReflectionProperty(TimeoutRetryCooldown::class, 'spentAt'))->getValue())->toBe([]);
 });
 
 it('does not take a server error reply that mentions a timeout for a timed-out connect', function (): void {

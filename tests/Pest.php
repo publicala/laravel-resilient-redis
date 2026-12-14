@@ -5,8 +5,8 @@ declare(strict_types=1);
 use Illuminate\Support\Sleep;
 use Illuminate\Support\Str;
 use Publicala\ResilientRedis\Failure;
-use Publicala\ResilientRedis\ResilientPhpRedisConnector;
 use Publicala\ResilientRedis\Tests\TestCase;
+use Publicala\ResilientRedis\TimeoutRetryCooldown;
 
 pest()
     ->extend(TestCase::class)
@@ -16,7 +16,7 @@ pest()
 
         // The connector remembers, for the whole process, the servers it spent a timeout retry on, and a fake server
         // can reuse an earlier test's port.
-        (new ReflectionProperty(ResilientPhpRedisConnector::class, 'timeoutRetrySpentAt'))->setValue(null, []);
+        (new ReflectionProperty(TimeoutRetryCooldown::class, 'spentAt'))->setValue(null, []);
     })
     ->in(__DIR__);
 
