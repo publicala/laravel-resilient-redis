@@ -36,25 +36,10 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
     private const float CLOSE_READ_TIMEOUT = 0.1;
 
     /**
-     * How long, in milliseconds, a timed-out attempt is not retried after this process spent its timeout retry on the same
-     * server. A long-running process then pays one extra attempt a minute while the server is down, not one per connect.
-     */
-    private const float TIMEOUT_COOLDOWN_MILLISECONDS = 60_000.0;
-
-    /**
      * The shortest read timeout, in seconds, a retry after a timeout gives its setup replies, so a retry that starts at the
      * end of the window still gets an answer from a healthy server.
      */
     private const float MINIMUM_SETUP_READ_TIMEOUT = 0.1;
-
-    /**
-     * When this process last spent a timeout retry on each server (its endpoint and port), or gave up on a connect to it
-     * that timed out, on the connector's clock. Static, so a queue worker or an Octane worker keeps it across the
-     * containers it boots. PHP-FPM clears it with each request.
-     *
-     * @var array<string, float>
-     */
-    private static array $timeoutRetrySpentAt = [];
 
     /**
      * When the setup replies (AUTH, SELECT, CLIENT SETNAME) of the attempt in progress must have arrived, on the
@@ -81,6 +66,7 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
         private readonly bool $recoverLostConnections = false,
         private readonly ?Closure $report = null,
         private readonly ?Closure $clock = null,
+        private readonly TimeoutRetryCooldown $timeoutRetryCooldown = new TimeoutRetryCooldown,
     ) {}
 
     /**
@@ -146,7 +132,7 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
 
             // A sleep can overrun its delay, so every retry checks the window at the moment it starts.
             if ($lastFailure instanceof Throwable && ! $policy->allowsAttemptAt($attemptStartedAt - $firstAttemptAt, $lastReason)) {
-                $this->giveUp($lastFailure, $config, $attempt - 1, $attemptStartedAt - $firstAttemptAt, $lastFailedAfter, $timedOut);
+                $this->giveUp($lastFailure, $config, $attempt - 1, $attemptStartedAt - $firstAttemptAt, $lastFailedAfter, $timedOut, $policy->retriesTimeouts);
             }
 
             // Once this connect met a timeout, an attempt waits for its setup replies only for what is left of the window.
@@ -162,18 +148,18 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
                 $this->closeFailedClient((bool) ($attemptConfig['persistent'] ?? false));
 
                 // A timeout follows one when this connect met one before, or the process spent its timeout retry on the server.
-                $timedOutBefore = $timedOut || (Failure::isTimeout($e) && $this->spentTimeoutRetryRecently($config));
+                $timedOutBefore = $timedOut || (Failure::isTimeout($e) && $this->timeoutRetryCooldown->spentRecently($this->server($config), $this->now(), $policy->retriesTimeouts));
                 $reason = $policy->retryReason($attempt, $e, $failedAfter, $timedOutBefore);
                 $delay = $reason === null ? null : $policy->backoffMilliseconds($attempt);
                 $timedOut = $timedOut || Failure::isTimeout($e);
 
                 if ($delay === null || ! $policy->allowsAttemptAt($this->now() - $firstAttemptAt + $delay, $reason)) {
-                    $this->giveUp($e, $config, $attempt, $this->now() - $firstAttemptAt, $failedAfter, $timedOut);
+                    $this->giveUp($e, $config, $attempt, $this->now() - $firstAttemptAt, $failedAfter, $timedOut, $policy->retriesTimeouts);
                 }
 
                 // Spent before the wait, so a connect to the same server that starts meanwhile finds it spent.
                 if ($reason === Failure::TIMED_OUT) {
-                    $this->spendTimeoutRetry($config);
+                    $this->timeoutRetryCooldown->spend($this->server($config), $this->now(), shared: true);
                 }
 
                 Sleep::for($delay)->milliseconds();
@@ -199,11 +185,7 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
 
             $this->reapplyNativeRetryOptions($client, $config);
 
-            // The server answers again, so its next timeout is a fresh one.
-            if (self::$timeoutRetrySpentAt !== []) {
-                unset(self::$timeoutRetrySpentAt[$this->server($config)]);
-                $this->forgetExpiredTimeoutRetries();
-            }
+            $this->timeoutRetryCooldown->clear($this->server($config), $this->now(), $policy->retriesTimeouts);
 
             if ($lastReason !== null && $this->report instanceof Closure) {
                 ($this->report)(new ConnectRecovered(
@@ -267,12 +249,13 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
      * Report a connect that failed on its last attempt and rethrow its error.
      *
      * @param  array<string, mixed>  $config
+     * @param  bool  $sharedCooldown  whether the connection turns the timeout retry on, and so shares the cooldown with other processes
      */
-    private function giveUp(Throwable $e, array $config, int $attempts, float $milliseconds, float $lastAttemptMilliseconds, bool $timedOut): never
+    private function giveUp(Throwable $e, array $config, int $attempts, float $milliseconds, float $lastAttemptMilliseconds, bool $timedOut, bool $sharedCooldown): never
     {
         // A connect that met a timeout on any attempt, whatever ended it, holds back the next timeout's retry.
         if ($timedOut) {
-            $this->spendTimeoutRetry($config);
+            $this->timeoutRetryCooldown->spend($this->server($config), $this->now(), $sharedCooldown);
         }
 
         if ($this->report instanceof Closure) {
@@ -289,39 +272,6 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
         }
 
         throw $e;
-    }
-
-    /**
-     * Whether this process spent its timeout retry on the connection's server within the cooldown, and no connect to it succeeded since.
-     *
-     * @param  array<string, mixed>  $config
-     */
-    private function spentTimeoutRetryRecently(array $config): bool
-    {
-        $this->forgetExpiredTimeoutRetries();
-
-        return isset(self::$timeoutRetrySpentAt[$this->server($config)]);
-    }
-
-    /**
-     * @param  array<string, mixed>  $config
-     */
-    private function spendTimeoutRetry(array $config): void
-    {
-        self::$timeoutRetrySpentAt[$this->server($config)] = $this->now();
-    }
-
-    /**
-     * Drop the servers whose cooldown ran out, so a worker that met many of them does not keep them all.
-     */
-    private function forgetExpiredTimeoutRetries(): void
-    {
-        $now = $this->now();
-
-        self::$timeoutRetrySpentAt = array_filter(
-            self::$timeoutRetrySpentAt,
-            fn (float $spentAt): bool => $now - $spentAt < self::TIMEOUT_COOLDOWN_MILLISECONDS,
-        );
     }
 
     /**

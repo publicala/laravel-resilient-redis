@@ -12,11 +12,12 @@ use Publicala\ResilientRedis\Events\ConnectRecovered;
 use Publicala\ResilientRedis\ResilientPhpRedisConnection;
 use Publicala\ResilientRedis\ResilientPhpRedisConnector;
 use Publicala\ResilientRedis\Tests\Support\FakeRedisServer;
+use Publicala\ResilientRedis\TimeoutRetryCooldown;
 
 /**
  * @param  list<object>  $reported
  */
-function connectorReportingTo(array &$reported, ?Closure $clock = null, bool $recoverLostConnections = false): ResilientPhpRedisConnector
+function connectorReportingTo(array &$reported, ?Closure $clock = null, bool $recoverLostConnections = false, ?TimeoutRetryCooldown $cooldown = null): ResilientPhpRedisConnector
 {
     return new ResilientPhpRedisConnector(
         recoverLostConnections: $recoverLostConnections,
@@ -24,6 +25,7 @@ function connectorReportingTo(array &$reported, ?Closure $clock = null, bool $re
             $reported[] = $event;
         },
         clock: $clock,
+        timeoutRetryCooldown: $cooldown ?? new TimeoutRetryCooldown(cooldownDirectory()),
     );
 }
 
@@ -40,6 +42,22 @@ function stallingClock(int $stalledReadings = PHP_INT_MAX): Closure
     return function () use (&$now, &$readings, $stalledReadings): float {
         return $now += ++$readings <= $stalledReadings ? 1100.0 : 1.0;
     };
+}
+
+/**
+ * The cooldown's marker files anywhere under the directory, which link to nothing and are named by a hash of their server.
+ *
+ * @return list<string>
+ */
+function markersUnder(string $directory): array
+{
+    $entries = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS));
+
+    return collect(iterator_to_array($entries))
+        ->filter(fn (SplFileInfo $entry): bool => $entry->isFile() && preg_match('/^[0-9a-f]{32}$/', $entry->getFilename()) === 1)
+        ->keys()
+        ->values()
+        ->all();
 }
 
 /**
@@ -263,9 +281,12 @@ it('does not retry a timeout to a server it spent its timeout retry on within th
     $reported = [];
     $now = 0.0;
 
+    // The shared cooldown reads the wall clock, in whole seconds.
     $connector = connectorReportingTo($reported, function () use (&$now): float {
         return $now;
-    });
+    }, cooldown: new TimeoutRetryCooldown(cooldownDirectory(), function () use (&$now): int {
+        return intdiv((int) $now, 1000);
+    }));
 
     expect(fn (): PhpRedisConnection => $connector->connect($config, []))->toThrow(ErrorException::class, 'Handshake timed out');
 
@@ -275,7 +296,8 @@ it('does not retry a timeout to a server it spent its timeout retry on within th
     expect(fn (): PhpRedisConnection => $connector->connect($config, []))->toThrow(ErrorException::class, 'Handshake timed out')
         ->and($server->acceptedConnections())->toBe(3);
 
-    $now += 60_000.0;
+    // The minute ends with the second after it, since a file's time has a resolution of a second.
+    $now += 61_000.0;
 
     expect($connector->connect($config, [])->ping())->toBeTrue()
         ->and($server->acceptedConnections())->toBe(5)
@@ -386,7 +408,206 @@ it('forgets the servers whose minute ran out once any connect succeeds', functio
     $now = 60_000.0;
     $connector->connect(retryingTimeouts($third), []);
 
-    expect((new ReflectionProperty(ResilientPhpRedisConnector::class, 'timeoutRetrySpentAt'))->getValue())->toBe([]);
+    expect((new ReflectionProperty(TimeoutRetryCooldown::class, 'spentAt'))->getValue())->toBe([]);
+});
+
+it('shares a spent timeout retry with the PHP processes that share its temporary directory, as PHP-FPM requests do', function (): void {
+    $server = FakeRedisServer::start(['stall', 'stall', 'stall', 'stall', 'stall', 'serve'], tls: true);
+    $config = retryingTimeouts($server);
+    $reported = [];
+    $wall = 1_000;
+
+    $connector = connectorReportingTo($reported, cooldown: new TimeoutRetryCooldown(cooldownDirectory(), function () use (&$wall): int {
+        return $wall;
+    }));
+
+    expect(fn (): PhpRedisConnection => $connector->connect($config, []))->toThrow(ErrorException::class, 'Handshake timed out');
+
+    // Each request starts without the process's own memory, and each one that gives up after a timeout starts the minute again.
+    forgetTimeoutRetries();
+    $wall += 60;
+
+    expect(fn (): PhpRedisConnection => $connector->connect($config, []))->toThrow(ErrorException::class, 'Handshake timed out');
+
+    // A minute and a second after the first spend, the second request's give-up still holds the retry back.
+    forgetTimeoutRetries();
+    $wall += 1;
+
+    expect(fn (): PhpRedisConnection => $connector->connect($config, []))->toThrow(ErrorException::class, 'Handshake timed out');
+
+    forgetTimeoutRetries();
+    $wall += 61;
+
+    expect($connector->connect($config, [])->ping())->toBeTrue()
+        ->and($server->acceptedConnections())->toBe(6)
+        ->and(collect($reported)->map(fn (object $event): array => [$event::class, $event->context()['attempts']])->all())->toBe([
+            [ConnectFailed::class, 2],
+            [ConnectFailed::class, 1],
+            [ConnectFailed::class, 1],
+            [ConnectRecovered::class, 2],
+        ]);
+});
+
+it('shares the timeout retry before the wait, so a request that times out meanwhile does not take another', function (): void {
+    $server = FakeRedisServer::start(['stall', 'stall', 'serve'], tls: true);
+    $config = retryingTimeouts($server);
+    $reported = [];
+    $overlapping = null;
+
+    $connector = connectorReportingTo($reported);
+
+    Sleep::whenFakingSleep(function () use ($connector, $config, &$overlapping): void {
+        if ($overlapping === null) {
+            forgetTimeoutRetries();
+            $overlapping = rescue(fn (): PhpRedisConnection => $connector->connect($config, []), fn (Throwable $e): Throwable => $e, false);
+        }
+    });
+
+    expect($connector->connect($config, [])->ping())->toBeTrue()
+        ->and($overlapping)->toBeInstanceOf(ErrorException::class)
+        ->and($server->acceptedConnections())->toBe(3)
+        ->and(collect($reported)->map(fn (object $event): array => [$event::class, $event->context()['attempts']])->all())->toBe([
+            [ConnectFailed::class, 1],
+            [ConnectRecovered::class, 2],
+        ]);
+});
+
+it('retries a timeout again once a connect to the server succeeds in any process', function (): void {
+    $server = FakeRedisServer::start(['stall', 'stall', 'serve', 'stall', 'serve'], tls: true);
+    $config = retryingTimeouts($server);
+    $reported = [];
+
+    $connector = connectorReportingTo($reported);
+
+    expect(fn (): PhpRedisConnection => $connector->connect($config, []))->toThrow(ErrorException::class, 'Handshake timed out');
+
+    forgetTimeoutRetries();
+    expect($connector->connect($config, [])->ping())->toBeTrue();
+
+    forgetTimeoutRetries();
+    expect($connector->connect($config, [])->ping())->toBeTrue()
+        ->and($server->acceptedConnections())->toBe(5)
+        ->and(end($reported))->toBeInstanceOf(ConnectRecovered::class);
+});
+
+it('keeps the timeout retry a connection without it spends to its own process', function (): void {
+    $server = FakeRedisServer::start(['stall', 'stall', 'serve'], tls: true);
+    $reported = [];
+
+    $connector = connectorReportingTo($reported);
+
+    expect(fn (): PhpRedisConnection => $connector->connect(retryingTimeouts($server, ['connect_retry_timeouts' => false]), []))
+        ->toThrow(ErrorException::class, 'Handshake timed out')
+        ->and(file_exists(cooldownDirectory()))->toBeFalse();
+
+    forgetTimeoutRetries();
+
+    expect($connector->connect(retryingTimeouts($server), [])->ping())->toBeTrue()
+        ->and(collect($reported)->map(fn (object $event): array => [$event::class, $event->context()['attempts']])->all())->toBe([
+            [ConnectFailed::class, 1],
+            [ConnectRecovered::class, 2],
+        ]);
+});
+
+it('keeps the cooldown to the process when the shared directory is not a private one', function (Closure $directory): void {
+    $server = FakeRedisServer::start(['stall', 'stall', 'stall', 'serve'], tls: true);
+    $config = retryingTimeouts($server);
+    $reported = [];
+
+    mkdir(cooldownDirectory(), 0700);
+    $connector = connectorReportingTo($reported, cooldown: new TimeoutRetryCooldown($directory(cooldownDirectory())));
+
+    expect(fn (): PhpRedisConnection => $connector->connect($config, []))->toThrow(ErrorException::class, 'Handshake timed out');
+
+    forgetTimeoutRetries();
+
+    expect($connector->connect($config, [])->ping())->toBeTrue()
+        ->and(markersUnder(cooldownDirectory()))->toBe([])
+        ->and(end($reported))->toBeInstanceOf(ConnectRecovered::class);
+})->with([
+    'open to other users' => function (string $parent): string {
+        mkdir($parent.'/markers', 0755);
+        chmod($parent.'/markers', 0755);
+
+        return $parent.'/markers';
+    },
+    'a link to a private directory' => function (string $parent): string {
+        mkdir($parent.'/elsewhere', 0700);
+        symlink($parent.'/elsewhere', $parent.'/markers');
+
+        return $parent.'/markers';
+    },
+    'a file' => function (string $parent): string {
+        touch($parent.'/markers');
+        chmod($parent.'/markers', 0600);
+
+        return $parent.'/markers';
+    },
+
+    'in a parent where anyone can replace it' => function (string $parent): string {
+        mkdir($parent.'/shared');
+        chmod($parent.'/shared', 0777);
+
+        return $parent.'/shared/markers';
+    },
+    'in a parent where a group can replace it' => function (string $parent): string {
+        mkdir($parent.'/shared');
+        chmod($parent.'/shared', 0770);
+
+        return $parent.'/shared/markers';
+    },
+    'under a parent that does not exist' => fn (string $parent): string => $parent.'/missing/markers',
+]);
+
+it('keeps the cooldown to the process when another user owns the shared directory or its parent', function (Closure $directory): void {
+    $server = FakeRedisServer::start(['stall', 'stall', 'stall', 'serve'], tls: true);
+    $config = retryingTimeouts($server);
+    $reported = [];
+
+    mkdir(cooldownDirectory(), 0700);
+    $connector = connectorReportingTo($reported, cooldown: new TimeoutRetryCooldown($directory(cooldownDirectory())));
+
+    expect(fn (): PhpRedisConnection => $connector->connect($config, []))->toThrow(ErrorException::class, 'Handshake timed out');
+
+    forgetTimeoutRetries();
+
+    expect($connector->connect($config, [])->ping())->toBeTrue()
+        ->and(markersUnder(cooldownDirectory()))->toBe([])
+        ->and(end($reported))->toBeInstanceOf(ConnectRecovered::class);
+})->with([
+    'the directory' => function (string $parent): string {
+        mkdir($parent.'/markers', 0700);
+        chown($parent.'/markers', 65534);
+
+        return $parent.'/markers';
+    },
+    'its parent, which only the sticky bit protects' => function (string $parent): string {
+        mkdir($parent.'/shared');
+        chmod($parent.'/shared', 01777);
+        chown($parent.'/shared', 65534);
+
+        return $parent.'/shared/markers';
+    },
+])->skip(! function_exists('posix_geteuid') || posix_geteuid() !== 0, 'Only root can give a directory to another user.');
+
+it('never lets the shared cooldown change how a connect ends', function (): void {
+    $server = FakeRedisServer::start(['stall', 'stall', 'stall', 'serve'], tls: true);
+    $config = retryingTimeouts($server);
+    $reported = [];
+
+    $connector = connectorReportingTo($reported, cooldown: new TimeoutRetryCooldown(cooldownDirectory(), function (): int {
+        throw new RuntimeException('The clock failed.');
+    }));
+
+    expect(fn (): PhpRedisConnection => $connector->connect($config, []))->toThrow(ErrorException::class, 'Handshake timed out');
+
+    forgetTimeoutRetries();
+
+    expect($connector->connect($config, [])->ping())->toBeTrue()
+        ->and(collect($reported)->map(fn (object $event): array => [$event::class, $event->context()['attempts']])->all())->toBe([
+            [ConnectFailed::class, 2],
+            [ConnectRecovered::class, 2],
+        ]);
 });
 
 it('does not take a server error reply that mentions a timeout for a timed-out connect', function (): void {
