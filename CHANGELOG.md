@@ -4,6 +4,12 @@ All notable changes to `publicala/laravel-resilient-redis`.
 
 The top `## ` header is always the most recent version (`## vX.Y.Z`, exact), and that header is the source of truth the release workflow reads. Adding a new top block to this file is what cuts a release.
 
+## v3.7.0
+
+### Changed
+
+- **PHP processes share the timeout retry cooldown.** A process that spent its timeout retry on an endpoint, or gave up on a connect to it after a timeout, skipped the next timeout's retry for a minute, but PHP-FPM cleared that memory with each request, so during an outage every request waited out the retry, about twice the connect `timeout`, before it failed. Connections that set `connect_retry_timeouts` now share the cooldown, through an empty file per endpoint in a directory of the user's own under `sys_get_temp_dir()`, with the processes that run as the same user and see the same directory. An outage then costs each request one timeout again, a timeout once in a while still gets its retry, and a connect that succeeds anywhere clears the endpoint. When the directory is not private to the user, or the filesystem fails, each process keeps its own cooldown as before.
+
 ## v3.6.0
 
 ### Added

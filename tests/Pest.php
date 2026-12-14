@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Illuminate\Filesystem\Filesystem;
 use Illuminate\Support\Sleep;
 use Illuminate\Support\Str;
 use Publicala\ResilientRedis\Failure;
@@ -16,9 +17,35 @@ pest()
 
         // The connector remembers, for the whole process, the servers it spent a timeout retry on, and a fake server
         // can reuse an earlier test's port.
-        (new ReflectionProperty(TimeoutRetryCooldown::class, 'spentAt'))->setValue(null, []);
+        forgetTimeoutRetries();
+        cooldownDirectory(fresh: true);
+    })
+    ->afterEach(function (): void {
+        (new Filesystem)->deleteDirectory(cooldownDirectory());
     })
     ->in(__DIR__);
+
+/**
+ * Forget the timeout retries this process spent, as a new PHP-FPM request starts without them.
+ */
+function forgetTimeoutRetries(): void
+{
+    (new ReflectionProperty(TimeoutRetryCooldown::class, 'spentAt'))->setValue(null, []);
+}
+
+/**
+ * The running test's own directory for the shared timeout retry cooldown, which no cooldown has created yet.
+ */
+function cooldownDirectory(bool $fresh = false): string
+{
+    static $directory = null;
+
+    if ($fresh || $directory === null) {
+        $directory = sys_get_temp_dir().'/resilient-redis-test-'.bin2hex(random_bytes(8));
+    }
+
+    return $directory;
+}
 
 // phpredis reports a socket the server closed as "read error on connection" or as
 // "Connection lost", depending on whether it notices before or after it writes.
