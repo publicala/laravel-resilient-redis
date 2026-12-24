@@ -34,6 +34,8 @@ The package **never retries** these failures:
 - **A configuration error.** Wrong credentials (`WRONGPASS`, `NOAUTH`), a certificate that does not verify, a server that does not speak TLS, a host name that does not exist.
 - **Anything else.** A failure the package cannot name is rethrown as is.
 
+Laravel 13.47 and later connect a second time on their own after some of these failures. The package makes every attempt itself, whether its lost-connection recovery (below) is on or off, so a connect never takes more attempts than the connection allows.
+
 No attempt starts 6 seconds or more after the first one began. A resolver that times out after 5 seconds gets one retry, a slower one gets none, and a resolver that fails fast gets up to two.
 
 ### Retries a connect that timed out, once, when the connection opts in
@@ -125,7 +127,7 @@ The package's own switches live in `config/resilient-redis.php`. Each one reads 
 | Key | Environment variable | Default | Effect |
 | --- | --- | --- | --- |
 | `enabled` | `RESILIENT_REDIS_ENABLED` | `true` | When false, phpredis uses Laravel's stock connector, as if the package were not installed |
-| `recover_lost_connections` | `RESILIENT_REDIS_RECOVER_LOST_CONNECTIONS` | `true` | The lost-connection recovery. When false, phpredis connections keep Laravel's own handling |
+| `recover_lost_connections` | `RESILIENT_REDIS_RECOVER_LOST_CONNECTIONS` | `true` | The lost-connection recovery. When false, phpredis connections keep Laravel's own handling of a command that loses its connection. The connect retries stay the package's |
 | `log_recoveries` | `RESILIENT_REDIS_LOG_RECOVERIES` | `true` | One warning per recovery and per failed connect or rebuild |
 
 ```bash
