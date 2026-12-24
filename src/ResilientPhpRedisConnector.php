@@ -107,10 +107,6 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
      */
     public function connect(array $config, array $options): PhpRedisConnection
     {
-        if (! $this->recoverLostConnections) {
-            return parent::connect($config, $options);
-        }
-
         $formattedOptions = Arr::pull($config, 'options', []);
 
         if (isset($config['prefix'])) {
@@ -124,7 +120,11 @@ final class ResilientPhpRedisConnector extends PhpRedisConnector
         // persistent may sit on the connection, in its options or in the global redis.options, as createClient() reads it.
         $persistent = (bool) (array_merge($config, $options, $formattedOptions)['persistent'] ?? false);
 
-        return new ResilientPhpRedisConnection($connector(), $connector, $config, $this->report, $persistent);
+        // From 13.47, the parent's connect() calls the connector again after a lost connection, which would repeat every
+        // attempt createClient() makes.
+        return $this->recoverLostConnections
+            ? new ResilientPhpRedisConnection($connector(), $connector, $config, $this->report, $persistent)
+            : new PhpRedisConnection($connector(), $connector, $config);
     }
 
     /**

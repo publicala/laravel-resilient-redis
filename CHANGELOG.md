@@ -4,6 +4,12 @@ All notable changes to `publicala/laravel-resilient-redis`.
 
 The top `## ` header is always the most recent version (`## vX.Y.Z`, exact), and that header is the source of truth the release workflow reads. Adding a new top block to this file is what cuts a release.
 
+## v3.6.1
+
+### Fixed
+
+- **Laravel 13.47 and later no longer repeat a failed connect when `recover_lost_connections` is off.** From 13.47, Laravel's phpredis connector connects a second time after a lost connection. With the recovery off, the package went through that code, so its own attempts ran twice: 6 instead of 3 for a dropped socket, 2 for a connection with `connect_retries` set to `0`, and 2 for a stalled server, which doubled the wait. The package now makes every attempt itself with the recovery on or off. Applications that keep the recovery on, the default, were not affected.
+
 ## v3.6.0
 
 ### Added

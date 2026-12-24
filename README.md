@@ -4,7 +4,7 @@
 [![CI](https://github.com/publicala/laravel-resilient-redis/actions/workflows/ci.yml/badge.svg)](https://github.com/publicala/laravel-resilient-redis/actions/workflows/ci.yml)
 [![License](https://img.shields.io/packagist/l/publicala/laravel-resilient-redis.svg)](LICENSE)
 
-A managed Redis or Valkey drops connections now and then: a pooled socket goes stale, a TLS handshake gets reset, a failover moves the primary. Laravel retries a read that loses its connection mid-command (on 13.28 and later), but it never retries the **connect** itself, so the request, job or Horizon worker that happened to open the connection fails.
+A managed Redis or Valkey drops connections now and then: a pooled socket goes stale, a TLS handshake gets reset, a failover moves the primary. Laravel retries a read that loses its connection mid-command (on 13.28 and later), but before 13.47 it never retries the **connect** itself, and from 13.47 it tries once more without a wait, so the request, job or Horizon worker that happened to open the connection can still fail.
 
 This package retries a phpredis connect that fails fast and transiently, and, when a connection opts in, one that times out once. It recovers a command that loses its connection on every Laravel version it supports. Install it and every standalone phpredis connection uses it. No code changes.
 
@@ -33,6 +33,8 @@ The package **never retries** these failures:
 - **A stall.** A failure that took a second or more (a server that accepts the socket and never answers) would only stall again. Two exceptions: a DNS failure, since the resolver takes its own timeout to fail, and a pooled socket whose server went silent (below). Both may be retried whatever their duration, within the window below.
 - **A configuration error.** Wrong credentials (`WRONGPASS`, `NOAUTH`), a certificate that does not verify, a server that does not speak TLS, a host name that does not exist.
 - **Anything else.** A failure the package cannot name is rethrown as is.
+
+Laravel 13.47 and later connect a second time on their own after some of these failures. The package makes every attempt itself, whether its lost-connection recovery (below) is on or off, so a connect never takes more attempts than the connection allows.
 
 No attempt starts 6 seconds or more after the first one began. A resolver that times out after 5 seconds gets one retry, a slower one gets none, and a resolver that fails fast gets up to two.
 
@@ -125,7 +127,7 @@ The package's own switches live in `config/resilient-redis.php`. Each one reads 
 | Key | Environment variable | Default | Effect |
 | --- | --- | --- | --- |
 | `enabled` | `RESILIENT_REDIS_ENABLED` | `true` | When false, phpredis uses Laravel's stock connector, as if the package were not installed |
-| `recover_lost_connections` | `RESILIENT_REDIS_RECOVER_LOST_CONNECTIONS` | `true` | The lost-connection recovery. When false, phpredis connections keep Laravel's own handling |
+| `recover_lost_connections` | `RESILIENT_REDIS_RECOVER_LOST_CONNECTIONS` | `true` | The lost-connection recovery. When false, phpredis connections keep Laravel's own handling of a command that loses its connection. The connect retries stay the package's |
 | `log_recoveries` | `RESILIENT_REDIS_LOG_RECOVERIES` | `true` | One warning per recovery and per failed connect or rebuild |
 
 ```bash
