@@ -4,7 +4,7 @@
 [![CI](https://github.com/publicala/laravel-resilient-redis/actions/workflows/ci.yml/badge.svg)](https://github.com/publicala/laravel-resilient-redis/actions/workflows/ci.yml)
 [![License](https://img.shields.io/packagist/l/publicala/laravel-resilient-redis.svg)](LICENSE)
 
-A managed Redis or Valkey drops connections now and then: a pooled socket goes stale, a TLS handshake gets reset, a failover moves the primary. Laravel retries a read that loses its connection mid-command (on 13.28 and later), but it never retries the **connect** itself, so the request, job or Horizon worker that happened to open the connection fails.
+A managed Redis or Valkey drops connections now and then: a pooled socket goes stale, a TLS handshake gets reset, a failover moves the primary. Laravel retries a read that loses its connection mid-command (on 13.28 and later), but before 13.47 it never retries the **connect** itself, and from 13.47 it tries once more without a wait, so the request, job or Horizon worker that happened to open the connection can still fail.
 
 This package retries a phpredis connect that fails fast and transiently, and, when a connection opts in, one that times out once. It recovers a command that loses its connection on every Laravel version it supports. Install it and every standalone phpredis connection uses it. No code changes.
 
