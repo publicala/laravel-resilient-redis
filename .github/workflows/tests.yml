@@ -1,8 +1,8 @@
 name: Tests
 
 # Reusable body for the test matrix. The orchestrator (ci.yml) owns the event
-# routing and the needs DAG. This file carries only the job bodies so the
-# orchestrator stays readable.
+# routing and the needs DAG, and weekly-tests.yml runs the same matrix on a
+# schedule. This file carries only the job bodies so the callers stay readable.
 #
 # The suite drives real phpredis clients against a scripted server it starts
 # itself, plus a real Valkey for the paths a script cannot fake (CLIENT KILL,
