@@ -109,17 +109,20 @@ it('gives up after three attempts with a jittered wait between them, and reports
         ->and($reported[0]->context())->toMatchArray(['persistent' => false, 'attempts' => 3]);
 });
 
-it('makes the number of attempts the connection allows', function (int $retries, int $attempts): void {
+it('makes the number of attempts the connection allows', function (int $retries, int $attempts, bool $recover): void {
     $server = FakeRedisServer::start(['close-on-first-read']);
     $reported = [];
 
-    expect(fn (): PhpRedisConnection => connectorReportingTo($reported)->connect($server->config(['connect_retries' => $retries]), []))
+    expect(fn (): PhpRedisConnection => connectorReportingTo($reported, recoverLostConnections: $recover)->connect($server->config(['connect_retries' => $retries]), []))
         ->toThrow(RedisException::class);
 
     expect($server->acceptedConnections())->toBe($attempts);
 })->with([
     'no retries' => [0, 1],
     'four retries' => [4, 5],
+])->with([
+    'recovery off' => false,
+    'recovery on' => true,
 ]);
 
 it('takes the retries from redis.options over the connection itself', function (): void {

@@ -24,8 +24,8 @@ return [
     |
     | Rebuild the client after a command loses the server, and run a read
     | once more, on every Laravel version. From 13.28 this replaces
-    | Laravel's own recovery. When false, phpredis connections keep
-    | Laravel's own handling.
+    | Laravel's own recovery. When false, a command that loses the server
+    | keeps Laravel's own handling. Connects are retried either way.
     |
     */
 

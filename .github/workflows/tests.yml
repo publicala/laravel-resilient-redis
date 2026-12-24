@@ -78,11 +78,12 @@ jobs:
           - { php: '8.5', laravel: '13.*', valkey: '9.0.0' }
           # The releases where Laravel's own lost-connection handling changes:
           # 13.27 has none, 13.28 retries reads, 13.31 adds TLS resets, 13.33
-          # adds pipelines and transactions.
+          # adds pipelines and transactions, 13.47 connects a second time.
           - { php: '8.4', laravel: '13.27.*', valkey: '9.0.0' }
           - { php: '8.4', laravel: '13.28.*', valkey: '9.0.0' }
           - { php: '8.4', laravel: '13.31.*', valkey: '9.0.0' }
           - { php: '8.4', laravel: '13.33.*', valkey: '9.0.0' }
+          - { php: '8.4', laravel: '13.47.*', valkey: '9.0.0' }
           # The oldest release of each major in use, on each PHP it runs on.
           - { php: '8.3', laravel: '11.48.*', valkey: '9.0.0' }
           - { php: '8.4', laravel: '12.64.*', valkey: '9.0.0' }
