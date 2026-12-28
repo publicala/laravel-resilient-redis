@@ -1,0 +1,21 @@
+name: Weekly tests
+
+# Runs the test matrix against the latest dependencies when nobody pushes, so a
+# Laravel release that breaks the package fails here first. Laravel releases on
+# Tuesdays.
+#
+# The schedule stays out of ci.yml, whose `ci-success` gate every merge needs:
+# GitHub disables a public repository's scheduled workflow after 60 days without
+# activity.
+
+on:
+  schedule:
+    - cron: '23 9 * * 3'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: $/.github/workflows/tests.yml
