@@ -50,7 +50,7 @@ final readonly class ConnectRetryPolicy
     /**
      * The reason to retry a failed attempt, or null when the failure is final.
      *
-     * @param  bool  $timedOutRecently  whether an earlier attempt of this connect timed out, or this process spent its timeout retry on the same server within the last minute
+     * @param  bool  $timedOutRecently  whether an earlier attempt of this connect timed out, or a process sharing the cooldown spent its timeout retry on the same server within the last minute
      */
     public function retryReason(int $attempt, Throwable $e, float $attemptMilliseconds, bool $timedOutRecently = false): ?string
     {

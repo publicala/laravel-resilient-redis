@@ -22,6 +22,8 @@ Pest `it()` only. Every file declares `declare(strict_types=1)`.
 
 ## Running
 
+The suite needs the posix extension: the shared timeout retry cooldown checks who owns its directory with it, and without it the cooldown is not shared.
+
 ```bash
 composer test:unit      # the suite
 composer test:types     # PHPStan level 8

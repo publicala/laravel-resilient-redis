@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Rector\Caching\ValueObject\Storage\FileCacheStorage;
 use Rector\Config\RectorConfig;
+use RectorLaravel\Rector\FuncCall\UnlinkFuncCallToFileFacadeDeleteRector;
 use RectorLaravel\Set\LaravelSetList;
 
 return RectorConfig::configure()
@@ -27,8 +28,12 @@ return RectorConfig::configure()
         __DIR__.'/src',
         __DIR__.'/tests',
     ])
-    // A standalone script run by tests in its own process, with no autoloader.
-    ->withSkip([__DIR__.'/tests/Support/fake-redis-server.php'])
+    ->withSkip([
+        // A standalone script run by tests in its own process, with no autoloader.
+        __DIR__.'/tests/Support/fake-redis-server.php',
+        // The cooldown runs inside a connect, which needs no application container to resolve a facade.
+        UnlinkFuncCallToFileFacadeDeleteRector::class => [__DIR__.'/src/TimeoutRetryCooldown.php'],
+    ])
     ->withPreparedSets(
         deadCode: true,
         codeQuality: true,
