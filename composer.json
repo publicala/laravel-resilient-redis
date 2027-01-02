@@ -27,6 +27,7 @@
         "illuminate/support": "^11.48|^12.64|^13.23"
     },
     "require-dev": {
+        "composer": ">=2.11.0",
         "driftingly/rector-laravel": "^2.0",
         "larastan/larastan": "^3.0",
         "laravel/pint": "^1.0",
@@ -54,6 +55,30 @@
         }
     },
     "config": {
+        "policy": {
+            "cooldown": {
+                "period": "14 days",
+                "audit": "report",
+                "ignore": {
+                    "egulias/email-validator": {
+                        "constraint": "4.0.6",
+                        "reason": "Fixes PKSA-q5t3-8g8c-p7t9 and PKSA-vkg8-98zx-4wms, which affect every release up to 4.0.5"
+                    },
+                    "league/commonmark": {
+                        "constraint": "2.12.0",
+                        "reason": "Fixes PKSA-xfng-ksst-nh51, which affects every release from 2.3.0 to 2.11"
+                    },
+                    "nesbot/carbon": {
+                        "constraint": "3.17.0",
+                        "reason": "Fixes PKSA-b3p7-s4gx-q5h5 and PKSA-nd2j-dhbc-377c, which affect every release up to 3.16.1"
+                    },
+                    "nette/utils": {
+                        "constraint": "4.1.7",
+                        "reason": "Fixes PKSA-n1cr-865k-z8y6, which affects every 4.1 release up to 4.1.6"
+                    }
+                }
+            }
+        },
         "sort-packages": true,
         "allow-plugins": {
             "pestphp/pest-plugin": true

@@ -4,6 +4,12 @@ All notable changes to `publicala/laravel-resilient-redis`.
 
 The top `## ` header is always the most recent version (`## vX.Y.Z`, exact), and that header is the source of truth the release workflow reads. Adding a new top block to this file is what cuts a release.
 
+## v3.7.1
+
+### Changed
+
+- Contributors need Composer 2.11 or later. Dependency updates wait 14 days after each release. Applications that install this package keep their own Composer requirements and update policy.
+
 ## v3.7.0
 
 ### Changed
