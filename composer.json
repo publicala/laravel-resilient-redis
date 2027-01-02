@@ -27,6 +27,7 @@
         "illuminate/support": "^11.48|^12.64|^13.23"
     },
     "require-dev": {
+        "composer": ">=2.11.0",
         "driftingly/rector-laravel": "^2.0",
         "larastan/larastan": "^3.0",
         "laravel/pint": "^1.0",
@@ -54,6 +55,12 @@
         }
     },
     "config": {
+        "policy": {
+            "cooldown": {
+                "period": "14 days",
+                "audit": "report"
+            }
+        },
         "sort-packages": true,
         "allow-plugins": {
             "pestphp/pest-plugin": true
