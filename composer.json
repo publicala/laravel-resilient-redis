@@ -71,6 +71,10 @@
                     "nesbot/carbon": {
                         "constraint": "3.17.0",
                         "reason": "Fixes PKSA-b3p7-s4gx-q5h5 and PKSA-nd2j-dhbc-377c, which affect every release up to 3.16.1"
+                    },
+                    "nette/utils": {
+                        "constraint": "4.1.7",
+                        "reason": "Fixes PKSA-n1cr-865k-z8y6, which affects every 4.1 release up to 4.1.6"
                     }
                 }
             }
