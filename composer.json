@@ -58,7 +58,17 @@
         "policy": {
             "cooldown": {
                 "period": "14 days",
-                "audit": "report"
+                "audit": "report",
+                "ignore": {
+                    "egulias/email-validator": {
+                        "constraint": "4.0.6",
+                        "reason": "Fixes PKSA-q5t3-8g8c-p7t9 and PKSA-vkg8-98zx-4wms, which affect every release up to 4.0.5"
+                    },
+                    "nesbot/carbon": {
+                        "constraint": "3.17.0",
+                        "reason": "Fixes PKSA-b3p7-s4gx-q5h5 and PKSA-nd2j-dhbc-377c, which affect every release up to 3.16.1"
+                    }
+                }
             }
         },
         "sort-packages": true,
